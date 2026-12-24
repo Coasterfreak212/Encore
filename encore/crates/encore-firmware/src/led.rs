@@ -488,7 +488,7 @@ impl Subsystem for LedSubsystem {
                             display_volume = target;
                             self.broadcast_led(&animation);
                         }
-                    } else if look.light != Light::Dark {
+                    } else if look.light != Light::Dark && look.light != Light::Armed {
                         if let Ok(mut mcu) = self.mcu.lock() {
                             match voice.draw(&mut mcu, level, self.brightness, is_first_frame) {
                                 Ok(true) => self.voice.drawn(look.light),
@@ -510,12 +510,19 @@ impl Subsystem for LedSubsystem {
                         }
 
                         if bin_playback.is_none() {
-                            // Render either volume arc overlay or normal animation
-                            let frame = render_frame(&animation, frame_num, self.brightness);
+                            // Render normal animation, keeping the dim armed dot on top
+                            // when waiting for the wake word so the Lights page still works.
+                            let mut frame = render_frame(&animation, frame_num, self.brightness);
+                            keep_light(&mut frame, look.light);
 
                             if let Ok(mut mcu) = self.mcu.lock() {
-                                if let Err(e) = mcu.set_led_frames(&[frame], is_first_frame) {
-                                    debug!("LED: I2C write failed: {}", e);
+                                match mcu.set_led_frames(&[frame], is_first_frame) {
+                                    Ok(_) => {
+                                        if look.light == Light::Armed {
+                                            self.voice.drawn(look.light);
+                                        }
+                                    }
+                                    Err(e) => debug!("LED: I2C write failed: {}", e),
                                 }
                                 is_first_frame = false;
                             }
