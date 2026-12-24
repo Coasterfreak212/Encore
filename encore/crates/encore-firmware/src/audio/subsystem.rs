@@ -5,8 +5,9 @@
 //! real-time audio timing (not on tokio's thread pool).
 
 use crate::audio::alsa_ctl::AlsaCtl;
-use crate::audio::capture::{CaptureChannel, CaptureConsumer, CaptureManager};
-use crate::audio::mixer::MixerSlot;
+use crate::audio::capture::Capture;
+use crate::audio::microphone::Microphone;
+use crate::audio::mixer::{MixerSlot, Rhythm};
 use crate::audio::pcm::{AlsaPcm, PcmConfig};
 use crate::mcu::dac::Dac;
 use crate::mcu::dsp::Dsp;
@@ -16,6 +17,7 @@ use anyhow::{Context, Result};
 use encore_common::protocol::SubsystemState;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -218,7 +220,9 @@ pub enum AudioCmd {
     SetDrcPreset(encore_common::protocol::DrcPreset),
     // DSP
     SetDspVolume(u8),
-    SetMicMute(bool),
+    /// Bring the DSP, ring and dashboard in line with the mic mute flag.
+    /// Sent by [`MicMute`], which has already changed the flag.
+    ApplyMicMute,
     // Explorer (oneshot reply channels for async responses)
     DacRegRead {
         page: u8,
@@ -247,11 +251,38 @@ pub enum AudioCmd {
     DspPollEvents {
         reply: tokio::sync::oneshot::Sender<anyhow::Result<Vec<String>>>,
     },
-    // Mic test
-    StartMicTest,
-    StopMicTest,
     /// Re-broadcast EQ, DRC, and DSP state to dashboards (cold-start resync).
     BroadcastState,
+}
+
+/// The mic mute switch, for the button and the dashboard.
+///
+/// It changes the flag the capture thread reads, so the mic goes silent at once
+/// even while the audio subsystem is busy.
+#[derive(Clone)]
+pub struct MicMute {
+    flag: Arc<AtomicBool>,
+    audio_tx: mpsc::Sender<AudioCmd>,
+}
+
+impl MicMute {
+    pub fn set(&self, muted: bool) {
+        self.flag.store(muted, Ordering::Release);
+        self.apply();
+    }
+
+    /// Flip the live state, whoever set it last. Returns the new state.
+    pub fn toggle(&self) -> bool {
+        let muted = !self.flag.fetch_xor(true, Ordering::AcqRel);
+        self.apply();
+        muted
+    }
+
+    /// Waits for room in the queue, so the ring can't keep showing the old state.
+    fn apply(&self) {
+        let tx = self.audio_tx.clone();
+        tokio::spawn(async move { tx.send(AudioCmd::ApplyMicMute).await });
+    }
 }
 
 /// Handles returned when registering an audio source.
@@ -264,9 +295,11 @@ pub struct AudioSubsystem {
     cmd_rx: mpsc::Receiver<AudioCmd>,
     sources: Vec<Arc<MixerSlot>>,
     mixer_running: Arc<AtomicBool>,
-    capture_mgr: Option<CaptureManager>,
+    microphone: Microphone,
     eq_state: encore_common::protocol::EqState,
     drc_state: encore_common::protocol::DrcState,
+    /// Mic mute, shared with the capture thread, which silences the samples.
+    /// Changed through [`MicMute`].
     mic_muted: Arc<AtomicBool>,
     dsp_volume: u8,
     dsp_version: String,
@@ -291,8 +324,6 @@ pub struct AudioSubsystem {
     standby_timeout_secs: u32,
     /// Whether to power-gate the DSP in Standby (adds ~3.5s resume).
     dsp_power_gate: bool,
-    /// Shared flag: mic test active (mic monitor task reads this).
-    mic_test_active: Arc<AtomicBool>,
     /// Shared flag: any playback source active (the sense idle gate reads this).
     playback_active: Arc<AtomicBool>,
     /// How far to duck music while the voice/TTS source plays, as a percent
@@ -314,7 +345,7 @@ impl AudioSubsystem {
             cmd_rx,
             sources: Vec::new(),
             mixer_running: Arc::new(AtomicBool::new(false)),
-            capture_mgr: Some(CaptureManager::new()),
+            microphone: Microphone::default(),
             eq_state: encore_common::protocol::EqState::default(),
             drc_state: encore_common::protocol::DrcState::default(),
             mic_muted: Arc::new(AtomicBool::new(false)),
@@ -331,7 +362,6 @@ impl AudioSubsystem {
             idle_timeout_secs: 5,
             standby_timeout_secs: 60,
             dsp_power_gate: false,
-            mic_test_active: Arc::new(AtomicBool::new(false)),
             playback_active: Arc::new(AtomicBool::new(false)),
             duck_percent: Arc::new(AtomicU8::new(80)),
             thermal_throttle: Arc::new(AtomicBool::new(false)),
@@ -340,11 +370,6 @@ impl AudioSubsystem {
             // calibrated config default (0x37) so it's never louder than intended.
             max_volume_reg: 0x37,
         }
-    }
-
-    /// Shared flag read by the capture thread to silence mic audio while muted.
-    pub fn mic_muted_flag(&self) -> Arc<AtomicBool> {
-        self.mic_muted.clone()
     }
 
     /// Shared flag the thermal-protection task sets to force the amp muted on overheat.
@@ -434,24 +459,27 @@ impl AudioSubsystem {
         AudioSource { slot }
     }
 
-    /// Get a clone of the mic test active flag (shared with mic monitor task).
-    pub fn mic_test_flag(&self) -> Arc<AtomicBool> {
-        self.mic_test_active.clone()
+    /// What everyone listens through who wants to hear something.
+    pub fn microphone(&self) -> Microphone {
+        self.microphone.clone()
+    }
+
+    /// Get the mic mute switch. `audio_tx` is this subsystem's command channel.
+    pub fn mic_mute(&self, audio_tx: mpsc::Sender<AudioCmd>) -> MicMute {
+        MicMute {
+            flag: self.mic_muted.clone(),
+            audio_tx,
+        }
+    }
+
+    /// Whether the microphones are switched off, for the voice assistant.
+    pub fn is_mic_muted(&self) -> Arc<AtomicBool> {
+        self.mic_muted.clone()
     }
 
     /// Get a clone of the playback-active flag (shared with the sense idle gate).
     pub fn playback_active_flag(&self) -> Arc<AtomicBool> {
         self.playback_active.clone()
-    }
-
-    /// Register a capture consumer for a specific mic channel.
-    /// Returns a `CaptureConsumer` with an mpsc receiver for 16kHz mono S16 chunks.
-    /// Must be called before the audio subsystem is started.
-    pub fn add_capture_consumer(&mut self, channel: CaptureChannel) -> CaptureConsumer {
-        self.capture_mgr
-            .as_mut()
-            .expect("add_capture_consumer called after audio subsystem started")
-            .add_consumer(channel)
     }
 
     /// Broadcast a ServerMsg to all connected WebSocket clients.
@@ -535,6 +563,12 @@ impl AudioSubsystem {
                 self.bridge.unpark();
                 // Give DSP time to sync to restored I2S clocks
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                // Set the DSP's own mic mute again too.
+                if self.mic_muted.load(Ordering::Acquire) {
+                    if let Err(e) = dsp.set_mic_mute(true) {
+                        warn!("Audio: DSP mic mute after reload failed: {}", e);
+                    }
+                }
             }
 
             // Unmute DAC after DSP restore
@@ -734,26 +768,9 @@ impl Subsystem for AudioSubsystem {
             })
             .context("failed to spawn mixer thread")?;
 
-        // Spawn capture thread if consumers were registered
-        let capture_state = if let Some(mgr) = self.capture_mgr.take() {
-            if mgr.has_consumers() {
-                match mgr.start(1, 0, self.mic_muted.clone()) {
-                    Ok((running, handle)) => {
-                        info!("Audio: capture thread started");
-                        Some((running, handle))
-                    }
-                    Err(e) => {
-                        warn!("Audio: capture thread failed to start: {}", e);
-                        None
-                    }
-                }
-            } else {
-                info!("Audio: no capture consumers, skipping capture thread");
-                None
-            }
-        } else {
-            None
-        };
+        // Listens only while someone wants to hear something.
+        let capture = Capture::start(1, 0, self.microphone.clone(), self.mic_muted.clone());
+        let capture = capture.inspect_err(|e| warn!("Audio: no microphones: {e:#}"));
 
         // Power state management
         let mut power_tick = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -928,15 +945,26 @@ impl Subsystem for AudioSubsystem {
                             self.broadcast_dsp();
                             ctx.health.inc_msg();
                         }
-                        Some(AudioCmd::SetMicMute(muted)) => {
-                            self.mic_muted.store(muted, Ordering::Release);
+                        Some(AudioCmd::ApplyMicMute) => {
+                            let muted = self.mic_muted.load(Ordering::Acquire);
                             if let Err(e) = dsp.set_mic_mute(muted) {
                                 warn!("Audio: DSP mic mute failed: {}", e);
                             }
-                            // Notify LED subsystem of mic-mute state so it holds the red
-                            // mic-off indicator and preserves it across voice interactions.
+                            // Mirror stock's "microphone:mute" UI state on the ring: hold the
+                            // mic-off animation while muted, clear it on unmute. Covers both
+                            // the hardware mic button and the dashboard toggle (both land here).
                             if let Some(ref led) = self.led_tx {
-                                let _ = led.try_send(crate::led::LedCmd::SetMicMuted(muted));
+                                let cmd = if muted {
+                                    crate::led::LedCmd::PlayBin {
+                                        name: "L_301_d_micoff".into(),
+                                        repeat: true,
+                                    }
+                                } else {
+                                    crate::led::LedCmd::Animate(
+                                        encore_common::protocol::LedAnimation::Off,
+                                    )
+                                };
+                                let _ = led.try_send(cmd);
                             }
                             self.broadcast_dsp();
                             ctx.health.inc_msg();
@@ -974,14 +1002,6 @@ impl Subsystem for AudioSubsystem {
                             });
                             let _ = reply.send(result);
                         }
-                        Some(AudioCmd::StartMicTest) => {
-                            self.mic_test_active.store(true, Ordering::Relaxed);
-                            info!("Audio: mic test started");
-                        }
-                        Some(AudioCmd::StopMicTest) => {
-                            self.mic_test_active.store(false, Ordering::Relaxed);
-                            info!("Audio: mic test stopped");
-                        }
                         None => {
                             info!("Audio: command channel closed");
                             break;
@@ -1007,17 +1027,10 @@ impl Subsystem for AudioSubsystem {
             warn!("Audio: mixer thread panicked: {:?}", e);
         }
 
-        // Stop capture thread
-        if let Some((capture_running, capture_handle)) = capture_state {
-            capture_running.store(false, Ordering::Release);
-            if let Err(e) = capture_handle.join() {
-                warn!("Audio: capture thread panicked: {:?}", e);
-            }
-            info!("Audio: capture thread stopped");
-        }
-
         // Mute before exit
         io.mute().ok();
+        // Last, because it can take a while if the microphones are stuck.
+        drop(capture);
         info!("Audio: muted, shutdown complete");
 
         Ok(())
@@ -1330,18 +1343,18 @@ impl DrcProcessor {
     }
 }
 
-/// Dedicated mixer thread — reads from all active slots, sums, writes to ALSA.
-/// Runs on a real OS thread (not tokio) for deterministic timing.
-/// Supports parking (standby mode): closes PCM and waits on condvar until unparked.
-/// Move a Q16 gain toward `target` by at most `step` (click-free ducking ramp).
-fn ramp_gain(cur: u32, target: u32, step: u32) -> u32 {
-    if cur < target {
-        (cur + step).min(target)
-    } else {
-        cur.saturating_sub(step).max(target)
+/// Gives one period to the sound card, as soon as there is room for it.
+fn play(card: &mut AlsaPcm, period: &[i32], rhythm: &mut Rhythm) {
+    match card.write_frames(period) {
+        Ok(false) => {}
+        Ok(true) => rhythm.ran_dry(),
+        Err(e) => warn!("Mixer: PCM write error: {}", e),
     }
 }
 
+/// Dedicated mixer thread — reads from all active slots, sums, writes to ALSA.
+/// Runs on a real OS thread (not tokio) for deterministic timing.
+/// Supports parking (standby mode): closes PCM and waits on condvar until unparked.
 #[allow(clippy::too_many_arguments)]
 fn mixer_thread(
     pcm: AlsaPcm,
@@ -1364,6 +1377,7 @@ fn mixer_thread(
 
     let mut pcm: Option<AlsaPcm> = Some(pcm);
     let mut mix_buf = vec![0i32; samples_per_period];
+    let mut rhythm = Rhythm::default();
     let mut logged_first_audio = false;
 
     // While this speaker leads a group stream, its own DAC output is delayed to
@@ -1428,37 +1442,27 @@ fn mixer_thread(
             if !running.load(Ordering::Acquire) {
                 break;
             }
+        }
 
-            // Reopen PCM after unpark
+        let Some(card) = &mut pcm else {
+            // Reopen PCM after unpark. Without it, nothing is taken from the sources.
             match AlsaPcm::open(&PcmConfig::default()) {
                 Ok(new_pcm) => {
                     debug!("Mixer: PCM reopened after standby");
-                    pcm = Some(new_pcm);
+                    (pcm, rhythm) = (Some(new_pcm), Rhythm::default());
                 }
                 Err(e) => {
                     warn!("Mixer: PCM reopen failed: {}", e);
-                    // Try again next iteration
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    continue;
+                    std::thread::sleep(std::time::Duration::from_secs(1));
                 }
             }
-        }
+            continue;
+        };
 
         // Zero the mix buffer
         for s in mix_buf.iter_mut() {
             *s = 0;
         }
-
-        // Duck music under the voice/TTS source (both while listening after
-        // wake word / PTT and while TTS audio is playing).
-        let voice_active = sources.iter().any(|s| {
-            s.is_voice()
-                && (s.is_duck_requested() || (s.is_active() && s.available() >= samples_per_period))
-        });
-        let duck = duck_percent.load(Ordering::Relaxed).min(100) as u32;
-        let duck_q16 = crate::audio::mixer::GAIN_UNITY * (100 - duck) / 100;
-        // Ramp toward target each period (~0.5s full transition) so ducking is click-free.
-        const GAIN_STEP: u32 = crate::audio::mixer::GAIN_UNITY / 48;
 
         // When this speaker is a group follower, the leader's already-EQ/DRC'd
         // audio arrives in `network_in`. Play it straight through — re-applying
@@ -1473,20 +1477,12 @@ fn mixer_thread(
             .as_ref()
             .is_some_and(|a| a.load(Ordering::Relaxed));
 
-        // Sum all active sources
-        let mut any_active = false;
-        for slot in &sources {
-            let target = if slot.is_voice() || !voice_active {
-                crate::audio::mixer::GAIN_UNITY
-            } else {
-                duck_q16
-            };
-            slot.set_gain(ramp_gain(slot.gain(), target, GAIN_STEP));
-            if slot.is_active() && slot.available() >= samples_per_period {
-                slot.read_add(&mut mix_buf);
-                any_active = true;
-            }
-        }
+        // Sum all active sources, with music turned down under the voice (tts_duck_percent).
+        let duck = duck_percent.load(Ordering::Relaxed).min(100) as u32;
+        let duck_q16 = crate::audio::mixer::GAIN_UNITY * (100 - duck) / 100;
+        let due = rhythm.come(Instant::now());
+        let any_active = crate::audio::mixer::mix(&sources, duck_q16, &mut mix_buf);
+        sources.iter().for_each(|s| s.mark(due));
 
         if any_active {
             bridge.silence_count.store(0, Ordering::Release);
@@ -1625,11 +1621,7 @@ fn mixer_thread(
             leader_delay.process(&mut mix_buf, leading);
 
             // Write i32 samples directly as S32_LE to PCM
-            if let Some(ref mut p) = pcm {
-                if let Err(e) = p.write_frames(&mix_buf) {
-                    warn!("Mixer: PCM write error: {}", e);
-                }
-            }
+            play(card, &mix_buf, &mut rhythm);
         } else {
             // Increment silence count atomically
             bridge.silence_count.fetch_add(1, Ordering::Release);
@@ -1656,11 +1648,7 @@ fn mixer_thread(
             // delayed tail: push the silence through the delay so the ring
             // finishes playing out instead of freezing stale audio.
             leader_delay.process(&mut mix_buf, leading);
-            if let Some(ref mut p) = pcm {
-                if let Err(e) = p.write_frames(&mix_buf) {
-                    warn!("Mixer: PCM silence write error: {}", e);
-                }
-            }
+            play(card, &mix_buf, &mut rhythm);
         }
     }
 
@@ -1668,4 +1656,32 @@ fn mixer_thread(
         p.drop_pcm().ok();
     }
     info!("Mixer thread stopped");
+}
+
+#[cfg(test)]
+mod mic_mute_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mic_mute_is_immediate_shared_and_never_dropped() {
+        let (tx, rx) = mpsc::channel(1);
+        let audio = AudioSubsystem::new(rx);
+        let button = audio.mic_mute(tx.clone());
+        let dashboard = button.clone();
+        // The queue is full and nothing is reading it.
+        tx.try_send(AudioCmd::Mute).unwrap();
+
+        assert!(button.toggle());
+        assert!(audio.mic_muted.load(Ordering::Acquire));
+        dashboard.set(false);
+        assert!(!audio.mic_muted.load(Ordering::Acquire));
+        // The button follows the dashboard's change.
+        assert!(button.toggle());
+
+        let mut rx = audio.cmd_rx;
+        assert!(matches!(rx.recv().await, Some(AudioCmd::Mute)));
+        for _ in 0..3 {
+            assert!(matches!(rx.recv().await, Some(AudioCmd::ApplyMicMute)));
+        }
+    }
 }

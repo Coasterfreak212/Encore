@@ -3,12 +3,19 @@
 //! Read-only system metrics from /proc. Config management via TOML.
 //! These endpoints work independently of inter-subsystem channels.
 
+use crate::plugin::desk::Refused;
+use crate::plugin::Cover;
+use crate::restart;
 use axum::body::Bytes;
-use axum::http::StatusCode;
+use axum::extract::State;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use encore_common::config::EncoreConfigFile;
 use encore_common::protocol::{CpuCoreSnapshot, DiskUsage, NetInterfaceSnapshot};
+use encore_common::service::Change;
 use serde_json::{json, Value};
+use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 const CONFIG_PATH: &str = "/lsync/encore/config.toml";
@@ -25,31 +32,24 @@ pub async fn setup_handler() -> Json<Value> {
 }
 
 /// POST /api/setup/complete — finalize first-boot setup.
-/// Creates the config file with device name and AP keep-alive preference.
-pub async fn setup_complete_handler(Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+/// Creates the config file with the device name.
+pub async fn setup_complete_handler(
+    State(state): State<Arc<super::AppState>>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
     let device_name = body
         .get("device_name")
         .and_then(|v| v.as_str())
         .unwrap_or("Encore")
         .to_string();
-    let ap_keep_alive = body
-        .get("ap_keep_alive")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    info!("Setup: completing (name={})", device_name);
 
-    info!(
-        "Setup: completing (name={}, ap_keep_alive={})",
-        device_name, ap_keep_alive
-    );
-
-    // Load existing config (may have WiFi creds from SetWifi during setup)
-    let path = std::path::Path::new(CONFIG_PATH);
-    let mut cfg = EncoreConfigFile::load(path).unwrap_or_default();
-    cfg.device.name = device_name;
-    cfg.network.ap_keep_alive = ap_keep_alive;
-
-    match cfg.save(path) {
-        Ok(()) => {
+    // The file may already have WiFi creds from SetWifi during setup.
+    let saved = state.services.settings.replace(|cfg| {
+        cfg.device.name = device_name;
+    });
+    match saved {
+        Ok(_) => {
             info!("Setup: config saved to {}", CONFIG_PATH);
             (StatusCode::OK, Json(json!({ "status": "complete" })))
         }
@@ -101,6 +101,15 @@ fn keep_existing_secret(incoming: &mut Option<String>, existing: &Option<String>
     }
 }
 
+/// The config without its secrets. Only settings Encore knows are included: a table or
+/// key it doesn't expect, such as a misspelled password field, would get past the
+/// redaction.
+fn readable_config(path: &std::path::Path) -> anyhow::Result<toml::Value> {
+    let mut val = toml::Value::try_from(EncoreConfigFile::load(path)?)?;
+    redact_secrets(&mut val);
+    Ok(val)
+}
+
 /// GET /api/config — read config file, with secrets redacted.
 ///
 /// The API has no auth, so the WiFi/AP/MQTT passwords and VPN keys must never
@@ -109,22 +118,11 @@ fn keep_existing_secret(incoming: &mut Option<String>, existing: &Option<String>
 /// secret field comes back absent or blank.
 pub async fn config_handler() -> Json<Value> {
     debug!("API: /api/config");
-    match std::fs::read_to_string(CONFIG_PATH) {
-        Ok(content) => match toml::from_str::<toml::Value>(&content) {
-            Ok(mut val) => {
-                redact_secrets(&mut val);
-                Json(json!({ "config": val }))
-            }
-            Err(e) => {
-                // Don't echo the parse error: toml renders a snippet of the
-                // offending line, which could be a password line.
-                warn!("API: config parse error: {}", e);
-                Json(json!({ "error": "config parse error (see log)" }))
-            }
-        },
-        Err(_) => {
-            // No config file yet — return defaults
-            Json(json!({ "config": {} }))
+    match readable_config(std::path::Path::new(CONFIG_PATH)) {
+        Ok(val) => Json(json!({ "config": val })),
+        Err(e) => {
+            warn!("API: config can't be read: {}", e);
+            Json(json!({ "error": "config parse error (see log)" }))
         }
     }
 }
@@ -135,10 +133,13 @@ pub async fn config_handler() -> Json<Value> {
 /// back absent (or blanked). Absent/blank means "unchanged", not "clear" —
 /// clearing a stored secret requires editing config.toml directly.
 pub async fn config_save_handler(
+    State(state): State<Arc<super::AppState>>,
     Json(mut config): Json<EncoreConfigFile>,
 ) -> (StatusCode, Json<Value>) {
-    let path = std::path::Path::new(CONFIG_PATH);
-    if let Ok(existing) = EncoreConfigFile::load(path) {
+    let host_names = config.network.allowed_hosts.clone();
+    let saved = state.services.settings.replace(|existing| {
+        // Leaving it out keeps it, as for the secrets below.
+        config.keep_voice(existing.voice_section.as_ref());
         keep_existing_secret(
             &mut config.network.wifi_password,
             &existing.network.wifi_password,
@@ -156,10 +157,18 @@ pub async fn config_save_handler(
             &mut config.vpn.peer_preshared_key,
             &existing.vpn.peer_preshared_key,
         );
-    }
-    match config.save(path) {
-        Ok(()) => {
+        *existing = config;
+    });
+    match saved {
+        Ok(_) => {
+            crate::web::host::HOST_NAMES.set_extra(&host_names);
             info!("API: config saved to {}", CONFIG_PATH);
+            // Refresh open dashboards: they save their whole copy of the config,
+            // so an old one would undo this save.
+            let refresh = encore_common::protocol::ClientMsg::RequestConfig;
+            if let Err(e) = state.client_tx.try_send(refresh) {
+                warn!("API: could not refresh open dashboards: {}", e);
+            }
             (StatusCode::OK, Json(json!({ "status": "saved" })))
         }
         Err(e) => {
@@ -654,18 +663,8 @@ pub async fn wifi_scan_handler() -> impl axum::response::IntoResponse {
 
 /// POST /api/reboot — sync filesystems and reboot.
 pub async fn reboot_handler() -> impl axum::response::IntoResponse {
-    use std::process::Command;
-
-    // Sync filesystems
-    let _ = Command::new("sync").output();
-
-    // Schedule reboot after 3s
-    tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        let _ = std::process::Command::new("reboot").output();
-    });
-
-    axum::Json(serde_json::json!({ "status": "rebooting", "delay_secs": 3 }))
+    restart::soon();
+    Json(json!({ "status": "rebooting", "delay_secs": restart::DELAY.as_secs() }))
 }
 
 /// POST /api/factory-reset — forget WiFi, reset Encore settings to defaults, reboot.
@@ -675,98 +674,185 @@ pub async fn reboot_handler() -> impl axum::response::IntoResponse {
 /// wpa_supplicant.conf, then reboots. The device comes back in setup/AP mode with
 /// defaults. Recoverable, and deliberately NOT wired to the physical reset button so
 /// it cannot be triggered by accident.
-pub async fn factory_reset_handler() -> impl axum::response::IntoResponse {
+pub async fn factory_reset_handler(
+    State(state): State<Arc<super::AppState>>,
+) -> impl axum::response::IntoResponse {
+    use encore_common::config::remove_private;
     use std::process::Command;
 
-    let _ = std::fs::remove_file("/lsync/encore/config.toml");
+    // The next owner must not find someone's Spotify login. Asking first stops Soloist, which
+    // would otherwise save it again.
+    let _ = forget_spotify(&state).await;
+    let _ = std::fs::remove_dir_all(crate::spotify::FOLDER);
+    let _ = remove_private(crate::sendspin::KEY.as_ref());
+    // The last owner's Home Assistant must not hear the next one.
+    if let Err(e) = state.services.voice_key.forget() {
+        warn!("Factory reset: could not delete the key of the voice assistant: {e}");
+        let why = json!({ "error": "Could not delete the voice key, try again" });
+        return IntoResponse::into_response((StatusCode::INTERNAL_SERVER_ERROR, Json(why)));
+    }
+    state.services.settings.erase();
+
     let _ = std::fs::remove_file("/data/wifi/wpa_supplicant.conf");
-    crate::esphome::noise::delete_psk(std::path::Path::new(
-        crate::esphome::noise::DEFAULT_KEY_PATH,
-    ));
+    // The old shared SSH password must not survive the reset. If it would, don't restart as if
+    // all was well. Trying again does the rest.
+    let closed = tokio::task::spawn_blocking(crate::ssh::on_factory_reset).await;
+    if !matches!(closed, Ok(Ok(()))) {
+        warn!("Factory reset: could not close SSH: {closed:?}");
+        let why = json!({ "error": "Could not close SSH, try again" });
+        return IntoResponse::into_response((StatusCode::INTERNAL_SERVER_ERROR, Json(why)));
+    }
+    // Someone may have been told to trust the certificates of this speaker, and the next owner could
+    // make some with this key.
+    let _ = std::fs::remove_dir_all(super::tls::TLS_DIR);
+    // The logs name the Wi-Fi and the phones. They go last, because all of the above may log
+    // something, and nothing is written after that.
+    let erased = tokio::task::spawn_blocking(|| crate::crashlog::LOGBOOK.erase()).await;
+    if !matches!(erased, Ok(Ok(()))) {
+        let why = json!({ "error": "Could not delete the logs, try again" });
+        return IntoResponse::into_response((StatusCode::INTERNAL_SERVER_ERROR, Json(why)));
+    }
+    // Nor may the last owner's phones connect any more. None that comes now is kept.
+    for file in crate::bluetooth::FILES {
+        let _ = remove_private(file.as_ref());
+    }
+    // Somebody could pull the plug before the restart.
     let _ = Command::new("sync").output();
 
-    tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        let _ = std::process::Command::new("reboot").output();
-    });
-
-    axum::Json(serde_json::json!({ "status": "resetting", "delay_secs": 3 }))
+    restart::soon();
+    let answer = json!({ "status": "resetting", "delay_secs": restart::DELAY.as_secs() });
+    IntoResponse::into_response(Json(answer))
 }
 
-fn notify_esphome_key_change(state: &super::AppState) {
-    let key_path = std::path::Path::new(crate::esphome::noise::DEFAULT_KEY_PATH);
-    let (has_key, fp) = crate::esphome::noise::psk_status(key_path);
-    if let Some(ref tx) = state.voice_cmd_tx {
-        let _ = tx.try_send(crate::voice::VoiceSubsystemCmd::EsphomeKeyUpdated);
-    }
-    let cfg = EncoreConfigFile::load(std::path::Path::new(CONFIG_PATH)).unwrap_or_default();
-    if let Some(ref ntx) = state.network_cmd_tx {
-        let spec = crate::voice_mdns_spec_for_config(&cfg);
-        let _ = ntx.try_send(crate::network::NetworkCmd::SetVoiceService(spec));
-    }
-    let mut proto = encore_common::protocol::EncoreConfig::from_file(&cfg);
-    proto.redact_secrets();
-    proto.esphome_has_key = has_key;
-    proto.esphome_key_fingerprint = fp;
-    let msg = encore_common::protocol::ServerMsg::ConfigLoaded(Box::new(proto));
-    if let Ok(json) = serde_json::to_string(&msg) {
-        let _ = state.ws_tx.send(json);
-    }
-}
+// ── Services ──
 
-fn no_store_json(status: StatusCode, value: Value) -> axum::response::Response {
-    use axum::http::header;
-    use axum::response::IntoResponse;
-    (status, [(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
-}
-
-/// POST /api/esphome/key/generate — generate a fresh 32-byte Noise PSK (0600)
-/// and return it once over the HTTPS/local dashboard API with `no-store`.
-pub async fn esphome_key_generate_handler(
-    axum::extract::State(state): axum::extract::State<std::sync::Arc<super::AppState>>,
-) -> axum::response::Response {
-    let key_path = std::path::Path::new(crate::esphome::noise::DEFAULT_KEY_PATH);
-    match crate::esphome::noise::generate_and_save_psk(key_path) {
-        Ok((psk, b64)) => {
-            let fp = crate::esphome::noise::psk_fingerprint(&psk);
-            info!("ESPHome: generated new Noise encryption key (fp={})", fp);
-            notify_esphome_key_change(&state);
-            no_store_json(StatusCode::OK, json!({ "key": b64, "fingerprint": fp }))
+/// POST /api/services/{id} — change one setting of a service, such as its switch.
+pub async fn service_change_handler(
+    State(state): State<Arc<super::AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    body: Result<Json<Change>, axum::extract::rejection::JsonRejection>,
+) -> (StatusCode, Json<Value>) {
+    let Ok(Json(change)) = body else {
+        return refusal(StatusCode::BAD_REQUEST, "The request wasn't understood");
+    };
+    let desk = state.services.desk.clone();
+    // Writing to flash takes a moment.
+    let changed = tokio::task::spawn_blocking(move || desk.change(&id, change)).await;
+    match changed {
+        Ok(Ok(())) => answer(Ok(())),
+        Ok(Err(refused @ Refused::Unknown)) => {
+            refusal(StatusCode::BAD_REQUEST, &refused.to_string())
         }
-        Err(e) => {
-            warn!("ESPHome: failed to generate Noise key: {}", e);
-            no_store_json(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({ "error": "failed to generate encryption key" }),
-            )
-        }
+        Ok(Err(refused @ Refused::NotSaved)) => answer(Err(refused.to_string())),
+        Err(e) => answer(Err(e.to_string())),
     }
 }
 
-/// POST /api/esphome/key — validate and store a user-supplied base64 32-byte
-/// Noise PSK (0600) without echoing or logging the key material.
-pub async fn esphome_key_set_handler(
-    axum::extract::State(state): axum::extract::State<std::sync::Arc<super::AppState>>,
-    Json(body): Json<Value>,
-) -> axum::response::Response {
-    let Some(key_b64) = body.get("key").and_then(|v| v.as_str()) else {
-        return no_store_json(
+/// GET /api/services/{id}/cover — the cover of what plays, if the service holds it itself.
+pub async fn service_cover_handler(
+    State(state): State<Arc<super::AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    cover_response(state.services.desk.cover(&id).as_deref())
+}
+
+fn cover_response(cover: Option<&Cover>) -> Response {
+    let Some(cover) = cover else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let headers = [
+        (header::CONTENT_TYPE, cover.kind),
+        (header::CACHE_CONTROL, "no-store"),
+        // It comes from another device, so a browser may show it as a picture and nothing else.
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; sandbox",
+        ),
+    ];
+    (headers, cover.bytes.clone()).into_response()
+}
+
+// ── Spotify ──
+
+/// What the dashboard sends to set Spotify up. Not `Debug`, because it contains the key.
+#[derive(serde::Deserialize)]
+pub struct SpotifySetupBody {
+    key: String,
+    /// The person has seen and accepted the terms for using Spotify on this speaker.
+    #[serde(default)]
+    agreed: bool,
+}
+
+/// How long the module may take to answer. It usually does at once.
+const SPOTIFY_ANSWER: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn refusal(status: StatusCode, why: &str) -> (StatusCode, Json<Value>) {
+    (status, Json(json!({ "error": why })))
+}
+
+/// POST /api/spotify — store the owner's own Soloist key and start using it.
+///
+/// This doesn't go over the WebSocket like most settings, because the answer matters, and so that
+/// the key can't end up in a message that is logged or sent on. Nothing ever returns it.
+pub async fn spotify_setup_handler(
+    State(state): State<Arc<super::AppState>>,
+    body: Result<Json<SpotifySetupBody>, axum::extract::rejection::JsonRejection>,
+) -> (StatusCode, Json<Value>) {
+    // The reason for a rejection could quote the key, so it is left out.
+    let Ok(Json(body)) = body else {
+        return refusal(StatusCode::BAD_REQUEST, "The request wasn't understood");
+    };
+    if !body.agreed {
+        return refusal(
             StatusCode::BAD_REQUEST,
-            json!({ "error": "missing base64 encryption key" }),
+            "Please agree to the terms for using Spotify first",
+        );
+    }
+    let Some(key) = crate::spotify::login::Key::new(&body.key) else {
+        return refusal(
+            StatusCode::BAD_REQUEST,
+            "That doesn't look like a key. Copy it again, without any spaces",
         );
     };
-    let key_path = std::path::Path::new(crate::esphome::noise::DEFAULT_KEY_PATH);
-    match crate::esphome::noise::save_psk_base64(key_path, key_b64) {
-        Ok(psk) => {
-            let fp = crate::esphome::noise::psk_fingerprint(&psk);
-            info!("ESPHome: updated Noise encryption key (fp={})", fp);
-            notify_esphome_key_change(&state);
-            no_store_json(StatusCode::OK, json!({ "ok": true, "fingerprint": fp }))
-        }
-        Err(_) => no_store_json(
-            StatusCode::BAD_REQUEST,
-            json!({ "error": "key must be valid base64 decoding to 32 non-zero bytes" }),
-        ),
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let request = crate::spotify::SetupRequest::UseKey(key, tx);
+    answer(ask_spotify(&state, request, rx).await)
+}
+
+/// DELETE /api/spotify — remove Soloist, the key and the login from this speaker.
+pub async fn spotify_forget_handler(
+    State(state): State<Arc<super::AppState>>,
+) -> (StatusCode, Json<Value>) {
+    answer(forget_spotify(&state).await)
+}
+
+async fn forget_spotify(state: &super::AppState) -> Result<(), String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let request = crate::spotify::SetupRequest::Forget(tx);
+    ask_spotify(state, request, rx).await
+}
+
+async fn ask_spotify(
+    state: &super::AppState,
+    request: crate::spotify::SetupRequest,
+    answer: tokio::sync::oneshot::Receiver<Result<(), String>>,
+) -> Result<(), String> {
+    let busy = || "Spotify is busy on this speaker. Try again in a moment".to_string();
+    let asked = async {
+        state.services.spotify.send(request).await.ok()?;
+        answer.await.ok()
+    };
+    match tokio::time::timeout(SPOTIFY_ANSWER, asked).await {
+        Ok(Some(result)) => result,
+        _ => Err(busy()),
+    }
+}
+
+fn answer(result: Result<(), String>) -> (StatusCode, Json<Value>) {
+    match result {
+        Ok(()) => (StatusCode::OK, Json(json!({ "status": "ok" }))),
+        Err(why) => refusal(StatusCode::INTERNAL_SERVER_ERROR, &why),
     }
 }
 
@@ -836,6 +922,8 @@ pub async fn update_handler(body: Bytes) -> (StatusCode, Json<Value>) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": reason})));
     }
 
+    let light = crate::lights::Update::start();
+
     // Ensure staging directory exists on writable partition
     if let Err(e) = std::fs::create_dir_all("/lsync/encore") {
         warn!("OTA: failed to create staging dir: {}", e);
@@ -864,19 +952,13 @@ pub async fn update_handler(body: Bytes) -> (StatusCode, Json<Value>) {
         }
     }
 
+    light.done();
     info!(
         "OTA: staged {} bytes to {}, rebooting in 3s",
         size, OTA_NEXT_PATH
     );
 
-    // Reboot after a delay so the response can be sent
-    tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        info!("OTA: rebooting now");
-        // sync filesystems before reboot
-        unsafe { libc::sync() };
-        unsafe { libc::reboot(libc::RB_AUTOBOOT) };
-    });
+    restart::soon();
 
     (
         StatusCode::OK,
@@ -998,6 +1080,9 @@ pub async fn firmware_flash_handler(body: axum::body::Body) -> (StatusCode, Json
         total
     );
 
+    // keep: from here until the restart, pulling the plug breaks the speaker.
+    let light = crate::lights::Update::start();
+
     // Flash to NAND via stock flash_image utility
     let output = tokio::task::spawn_blocking(|| {
         std::process::Command::new("flash_image")
@@ -1053,16 +1138,12 @@ pub async fn firmware_flash_handler(body: axum::body::Body) -> (StatusCode, Json
         }
     }
 
+    light.done();
+
     // Clean up staging file
     let _ = tokio::fs::remove_file(FIRMWARE_STAGING_PATH).await;
 
-    // Reboot after delay so the HTTP response can be sent
-    tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        info!("Firmware: rebooting now");
-        unsafe { libc::sync() };
-        unsafe { libc::reboot(libc::RB_AUTOBOOT) };
-    });
+    restart::soon();
 
     (
         StatusCode::OK,
@@ -1074,30 +1155,55 @@ pub async fn firmware_flash_handler(body: axum::body::Body) -> (StatusCode, Json
     )
 }
 
-/// `GET /api/sendspin/artwork` — serves the latest validated in-memory image received
-/// over the encrypted Sendspin `artwork@v1` channel (`image/jpeg` or `image/png` only).
-pub async fn sendspin_artwork_handler() -> impl axum::response::IntoResponse {
-    use axum::http::header;
-    use axum::response::IntoResponse;
-
-    let Some((content_type, body)) = crate::sendspin::cached_artwork() else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, content_type),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        body,
-    )
-        .into_response()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{keep_existing_secret, redact_secrets, validate_arm_elf};
+    use super::{
+        cover_response, keep_existing_secret, readable_config, redact_secrets, validate_arm_elf,
+    };
+    use crate::plugin::Cover;
+
+    #[test]
+    fn a_cover_is_a_picture_and_nothing_else() {
+        assert_eq!(cover_response(None).status(), 404);
+        let cover = Cover::new(b"\xff\xd8\xff<script>".to_vec()).unwrap();
+        let response = cover_response(Some(&cover));
+        assert_eq!(response.status(), 200);
+        for (name, value) in [
+            ("content-type", "image/jpeg"),
+            ("x-content-type-options", "nosniff"),
+            ("content-security-policy", "default-src 'none'; sandbox"),
+        ] {
+            assert_eq!(response.headers()[name], value);
+        }
+    }
+
+    #[test]
+    fn readable_config_never_shows_a_password() {
+        let path = std::env::temp_dir().join("encore_test_readable_config.toml");
+        for (content, readable) in [
+            (
+                "[network]\nwifi_ssid = \"Home\"\nwifi_password = \"hunter2\"\n",
+                true,
+            ),
+            (
+                "[network]\nwifi_ssid = \"Home\"\nwifi_pasword = \"hunter2\"\n",
+                true,
+            ),
+            ("[netwrok]\nwifi_password = \"hunter2\"\n", true),
+            ("[[network]]\nwifi_password = \"hunter2\"\n", false),
+            ("[network]\nwifi_password = \"hunter2\n", false),
+        ] {
+            std::fs::write(&path, content).unwrap();
+            let result = readable_config(&path);
+            assert_eq!(result.is_ok(), readable, "{content}");
+            assert!(!format!("{result:?}").contains("hunter2"), "{content}");
+            if let Ok(val) = result {
+                let ssid = val["network"].get("wifi_ssid").and_then(|v| v.as_str());
+                assert_eq!(ssid, content.contains("Home").then_some("Home"));
+            }
+        }
+        std::fs::remove_file(&path).ok();
+    }
 
     #[test]
     fn redact_strips_every_secret_and_keeps_the_rest() {

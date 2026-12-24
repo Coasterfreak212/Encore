@@ -4,14 +4,16 @@
 //! and writes 39-byte frames to the MCU via I2C.
 
 use crate::audio::subsystem::AudioCmd;
+use crate::lights::{Bluetooth, Front, Lights};
 use crate::mcu::{Mcu, McuEvent, LED_COUNT, LED_FRAME_SIZE};
 use crate::subsystem::{Subsystem, SubsystemContext};
+use crate::voice::ring::{Light, Look, Ring};
 use anyhow::Result;
 use encore_common::protocol::{LedAnimation, ServerMsg, SubsystemState};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{interval, Duration};
 use tracing::{debug, info};
 
@@ -23,28 +25,16 @@ pub enum LedCmd {
     SetVolume(u8),
     /// Play a stock .bin animation file by name.
     PlayBin { name: String, repeat: bool },
-    /// Play a stock .bin animation if `name` is non-empty and present in
-    /// `/usr/share/lights/`, otherwise play `fallback` programmatically.
-    /// Always broadcasts `fallback` to the WebUI so the live ring preview stays synced.
-    PlayBinOrFallback {
-        name: String,
-        repeat: bool,
-        fallback: LedAnimation,
-    },
-    /// Update the speech envelope level (0..=100) while `CortanaSpeaking` is active,
-    /// without resetting frame phase or spamming logs.
-    UpdateSpeakingLevel(u8),
-    /// Track hardware/dashboard mic-mute state so the red mic-off indicator
-    /// is preserved after voice interactions finish.
-    SetMicMuted(bool),
-    /// End a voice animation cleanly, restoring mic-muted red if muted or Off otherwise.
-    VoiceDone,
     /// Signal that all subsystems are ready (triggers boot-complete surge).
     BootComplete,
     /// Signal boot complete in safe mode (amber/blue surge then SafeMode animation).
     SafeBootComplete,
     /// Update the volume ring step size (1-5% per detent click).
     SetVolStep(u8),
+    /// The connection has changed, for the light in front.
+    Front(Front),
+    /// Bluetooth has changed, for the light at its button.
+    Bluetooth(Bluetooth),
 }
 
 /// Physical button actions routed from MCU events to main.rs.
@@ -63,18 +53,30 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(1000 / FPS);
 /// How many frames to show the volume arc after a volume change.
 const VOL_ARC_FRAMES: u32 = FPS as u32 * 2; // 2 seconds
 
+/// How much of the remaining way the volume light covers in each frame when the volume
+/// jumps, for example from the dashboard: it glides there.
+const GLIDE: f32 = 0.35;
+
+/// The same while a hand turns the ring. The ring only reports every 100 ms, which already
+/// puts the light behind the hand, so it must not add much of its own.
+const FOLLOW_HAND: f32 = 0.7;
+
 /// Default volume at startup (percent).
-const DEFAULT_VOLUME: u8 = 30;
+pub const DEFAULT_VOLUME: u8 = 30;
 
 /// Cache of stock .bin animation files (loaded once at startup).
 struct AnimationCache {
     files: HashMap<String, Vec<[u8; LED_FRAME_SIZE]>>,
 }
 
-/// Brightness scale applied to persistent looping `.bin` animations (such as
-/// `L_301_d_micoff` while the mic is muted). Running all 13 LEDs continuously
-/// at stock brightness (~71-100% PWM) heats the top PCB beneath the capacitive
-/// touch dome and causes the MSP430 MCU to fire phantom touch events.
+/// The light while the microphone is off.
+const MIC_OFF: &str = "L_301_d_micoff";
+/// What Harman's file shows for it, on all LEDs.
+const MIC_OFF_COLOR: [u8; 3] = [0xB5, 0x03, 0x03];
+
+/// Brightness of the microphone light, the only one that people leave on for hours. After a
+/// long time at Harman's brightness (71 % PWM), a speaker reported touches that nobody made,
+/// probably because the LEDs warm up the touch sensor. That stopped at 35 %.
 const PERSISTENT_BIN_THERMAL_SCALE: f32 = 0.35;
 
 /// Scale every RGB byte in a raw LED frame by `scale` (0.0..=1.0).
@@ -128,6 +130,19 @@ impl AnimationCache {
             }
         }
         info!("LED: loaded {} animation files", files.len());
+
+        // keep: a muted microphone must be visible, and Harman's last firmware, which Encore's
+        // images are built from, doesn't have this file. So Encore draws the light itself.
+        let mic_off = files.entry(MIC_OFF.to_string()).or_insert_with(|| {
+            let mut frame = [0u8; LED_FRAME_SIZE];
+            for led in frame.chunks_exact_mut(3) {
+                led.copy_from_slice(&MIC_OFF_COLOR);
+            }
+            vec![frame]
+        });
+        for frame in mic_off {
+            *frame = scale_bin_frame(frame, PERSISTENT_BIN_THERMAL_SCALE);
+        }
         AnimationCache { files }
     }
 
@@ -144,6 +159,101 @@ struct BinPlayer {
     is_first_batch: bool,
 }
 
+/// What happened in one frame of a .bin animation.
+#[derive(PartialEq)]
+enum Played {
+    Nothing,
+    Some,
+    /// It is over.
+    All,
+}
+
+impl BinPlayer {
+    fn new(frames: &[[u8; LED_FRAME_SIZE]], repeat: bool) -> Self {
+        Self {
+            frames: frames.to_vec(),
+            position: 0,
+            repeat,
+            is_first_batch: true,
+        }
+    }
+
+    /// Hands the next few frames to the MCU, which plays them by itself. Call it in every frame: it
+    /// only acts every 8 of them (264 ms, stock takes ~280 ms).
+    fn play(&mut self, mcu: &mut Mcu, frame_num: u32) -> Result<Played> {
+        if !frame_num.is_multiple_of(8) {
+            return Ok(Played::Nothing);
+        }
+        if self.position >= self.frames.len() {
+            if !self.repeat {
+                return Ok(Played::All);
+            }
+            self.position = 0;
+            self.is_first_batch = true;
+            return Ok(Played::Nothing);
+        }
+        let end = self.frames.len().min(self.position + 10);
+        mcu.set_led_frames(&self.frames[self.position..end], self.is_first_batch)?;
+        self.is_first_batch = false;
+        self.position = end;
+        Ok(Played::Some)
+    }
+}
+
+/// What the ring shows about the voice assistant, on top of what it shows otherwise.
+#[derive(Default)]
+struct VoiceLayer {
+    look: Look,
+    /// Harman's animation, if it is wanted and there is one.
+    stock: Option<BinPlayer>,
+    frame_num: u32,
+}
+
+impl VoiceLayer {
+    fn new(look: Look, cache: &AnimationCache) -> Self {
+        let file = look.light.stock().filter(|_| !look.classic);
+        let frames = file.and_then(|name| cache.get(name));
+        Self {
+            look,
+            stock: frames.map(|frames| BinPlayer::new(frames, true)),
+            frame_num: 0,
+        }
+    }
+
+    /// Returns whether anything was drawn.
+    fn draw(&mut self, mcu: &mut Mcu, level: u8, brightness: u8, is_first: bool) -> Result<bool> {
+        let frame_num = self.frame_num;
+        self.frame_num = frame_num.wrapping_add(1);
+        if let Some(stock) = &mut self.stock {
+            return Ok(stock.play(mcu, frame_num)? == Played::Some);
+        }
+        let frame = match self.look.light.classic(level) {
+            Some(animation) => render_frame(&animation, frame_num, brightness),
+            None => {
+                let mut frame = [0; LED_FRAME_SIZE];
+                show_armed(&mut frame);
+                frame
+            }
+        };
+        mcu.set_led_frames(&[frame], is_first)?;
+        Ok(true)
+    }
+}
+
+/// The volume may cover everything but the light that says that somebody listens.
+fn keep_light(volume: &mut [u8; LED_FRAME_SIZE], light: Light) {
+    if matches!(light, Light::Armed | Light::Listening) {
+        show_armed(volume);
+    }
+}
+
+/// The light in the middle, which stays on for as long as Home Assistant waits for the wake word. The
+/// volume doesn't cover it. It is well below what warms up the touch sensor, see
+/// [`PERSISTENT_BIN_THERMAL_SCALE`].
+fn show_armed(frame: &mut [u8; LED_FRAME_SIZE]) {
+    frame[12 * 3..].copy_from_slice(&[0, 40, 64]);
+}
+
 /// LED controller that runs animations on the 13-LED ring.
 /// Also polls MCU events and routes volume changes to the audio subsystem.
 pub struct LedSubsystem {
@@ -153,6 +263,9 @@ pub struct LedSubsystem {
     mcu: Arc<std::sync::Mutex<Mcu>>,
     ws_tx: Option<broadcast::Sender<String>>,
     group_cmd_tx: Option<mpsc::Sender<crate::group::GroupCmd>>,
+    volume_tx: Option<watch::Sender<u8>>,
+    /// What the voice assistant wants to show. It lies on top of everything else.
+    voice: Ring,
     brightness: u8,
     volume: u8,
     vol_step: u8,
@@ -173,6 +286,8 @@ impl LedSubsystem {
             mcu,
             ws_tx: None,
             group_cmd_tx: None,
+            volume_tx: None,
+            voice: Ring::default(),
             brightness: 100,
             volume: DEFAULT_VOLUME,
             vol_step: vol_step.clamp(1, 5),
@@ -188,6 +303,15 @@ impl LedSubsystem {
         self.group_cmd_tx = Some(tx);
     }
 
+    /// Set where the current volume is published, for whoever shares it.
+    pub fn set_volume_tx(&mut self, tx: watch::Sender<u8>) {
+        self.volume_tx = Some(tx);
+    }
+
+    pub fn set_voice_ring(&mut self, ring: Ring) {
+        self.voice = ring;
+    }
+
     fn broadcast_led(&self, anim: &LedAnimation) {
         if let Some(ref tx) = self.ws_tx {
             let msg = ServerMsg::LedStateChanged(anim.clone());
@@ -198,11 +322,11 @@ impl LedSubsystem {
     }
 
     fn broadcast_volume(&self) {
+        if let Some(tx) = &self.volume_tx {
+            tx.send_replace(self.volume);
+        }
         if let Some(ref tx) = self.ws_tx {
-            let msg = ServerMsg::VolumeChanged {
-                source: encore_common::protocol::SourceId::System,
-                level: self.volume,
-            };
+            let msg = ServerMsg::VolumeChanged { level: self.volume };
             if let Ok(json) = serde_json::to_string(&msg) {
                 let _ = tx.send(json);
             }
@@ -229,27 +353,18 @@ impl Subsystem for LedSubsystem {
         let mut frame_num: u32 = 0;
         let mut vol_arc_countdown: u32 = 0;
         let mut display_volume: f32 = self.volume as f32;
+        let mut turned_by_hand = false;
         let mut is_first_frame: bool = true;
+        let mut press_shown = false;
+        let now = std::time::Instant::now;
         let mut bin_playback: Option<BinPlayer> = None;
-        let mut mic_muted: bool = false;
-        let mut cortana_touch_guard_until: Option<std::time::Instant> = None;
+        let mut voice = VoiceLayer::default();
+        let mut lights = Lights::default();
         let mut ticker = interval(FRAME_INTERVAL);
 
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    if matches!(
-                        animation,
-                        LedAnimation::CortanaListening
-                            | LedAnimation::CortanaThinking
-                            | LedAnimation::CortanaSpeaking { .. }
-                    ) {
-                        cortana_touch_guard_until =
-                            Some(std::time::Instant::now() + Duration::from_secs(5));
-                    } else if matches!(animation, LedAnimation::CortanaError) {
-                        // Allow immediate tap-to-dismiss on blinking timer/error alerts.
-                        cortana_touch_guard_until = None;
-                    }
                     // Poll MCU events FIRST so volume changes affect this tick's frame.
                     if let Ok(mut mcu) = self.mcu.lock() {
                         match mcu.read_event() {
@@ -258,10 +373,11 @@ impl Subsystem for LedSubsystem {
                                 self.volume = (self.volume as u16 + delta).min(100) as u8;
                                 let _ = self.audio_tx.try_send(AudioCmd::SetVolume(self.volume));
                                 vol_arc_countdown = VOL_ARC_FRAMES;
+                                turned_by_hand = true;
                                 self.broadcast_volume();
                                 self.broadcast_led(&LedAnimation::VolumeArc { level: self.volume });
                                 if let Some(ref tx) = self.group_cmd_tx {
-                                    let _ = tx.try_send(crate::group::GroupCmd::SetVolume(self.volume));
+                                    let _ = tx.try_send(crate::group::GroupCmd::ShareVolume(self.volume));
                                 }
                                 info!("Volume: {} (+{})", self.volume, steps);
                             }
@@ -273,40 +389,32 @@ impl Subsystem for LedSubsystem {
                                 self.volume = (self.volume as u16).saturating_sub(delta) as u8;
                                 let _ = self.audio_tx.try_send(AudioCmd::SetVolume(self.volume));
                                 vol_arc_countdown = VOL_ARC_FRAMES;
+                                turned_by_hand = true;
                                 self.broadcast_volume();
                                 self.broadcast_led(&LedAnimation::VolumeArc { level: self.volume });
                                 if let Some(ref tx) = self.group_cmd_tx {
-                                    let _ = tx.try_send(crate::group::GroupCmd::SetVolume(self.volume));
+                                    let _ = tx.try_send(crate::group::GroupCmd::ShareVolume(self.volume));
                                 }
                                 info!("Volume: {} (-{})", self.volume, steps);
                             }
                             Ok(Some(McuEvent::TouchShortPress)) => {
-                                if cortana_touch_guard_until
-                                    .is_some_and(|u| std::time::Instant::now() < u)
-                                {
-                                    debug!(
-                                        "MCU: ignoring TouchShortPress during Cortana LED thermal guard"
-                                    );
-                                } else {
-                                    let _ = self.button_tx.try_send(ButtonAction::PlayPause);
-                                }
+                                let _ = self.button_tx.try_send(ButtonAction::PlayPause);
                             }
                             Ok(Some(McuEvent::TouchLongPress)) => {
-                                if cortana_touch_guard_until
-                                    .is_some_and(|u| std::time::Instant::now() < u)
-                                {
-                                    debug!(
-                                        "MCU: ignoring TouchLongPress during Cortana LED thermal guard"
-                                    );
-                                } else {
-                                    let _ = self.button_tx.try_send(ButtonAction::VoiceTrigger);
-                                }
+                                let _ = self.button_tx.try_send(ButtonAction::VoiceTrigger);
                             }
+                            // Too short for the request below, but not meant for pairing either.
+                            Ok(Some(McuEvent::BluetoothShort))
+                                if crate::press::PRESS.is_waiting(now()) => {}
                             Ok(Some(McuEvent::BluetoothShort)) => {
                                 let _ = self.button_tx.try_send(ButtonAction::BluetoothToggle);
                             }
                             Ok(Some(McuEvent::BluetoothLong)) => {
-                                debug!("MCU: bluetooth long press (reserved)");
+                                // keep: the only place that may confirm a request. It has to be
+                                // the real button, so nothing from the network may lead here.
+                                if !crate::press::PRESS.pressed(now()) {
+                                    debug!("MCU: bluetooth long press, nothing to confirm");
+                                }
                             }
                             Ok(Some(McuEvent::MicShort)) => {
                                 let _ = self.button_tx.try_send(ButtonAction::MicToggle);
@@ -326,10 +434,38 @@ impl Subsystem for LedSubsystem {
                             Ok(Some(event)) => {
                                 debug!("MCU event: {:?}", event);
                             }
-                            Ok(None) => {} // no event pending
+                            Ok(None) => crate::press::PRESS.no_event(now()),
                             Err(e) => {
                                 debug!("MCU read_event error: {}", e);
                             }
+                        }
+
+                        // While a request waits for the button, the ring shows that and nothing
+                        // else. Animations and volume from the network wait until it is over.
+                        let waiting = crate::press::PRESS.is_waiting(now());
+                        if waiting != press_shown {
+                            press_shown = waiting;
+                            is_first_frame = true;
+                            if let Some(player) = &mut bin_playback {
+                                player.is_first_batch = true;
+                            }
+                        }
+                        if waiting {
+                            let frame = render_waiting_for_press(frame_num);
+                            let _ = mcu.set_led_frames(&[frame], is_first_frame);
+                            is_first_frame = false;
+                            frame_num = frame_num.wrapping_add(1);
+                            continue;
+                        }
+                    }
+
+                    let (look, level) = self.voice.look();
+                    if voice.look != look {
+                        voice = VoiceLayer::new(look, &cache);
+                        is_first_frame = true;
+                        if let Some(player) = &mut bin_playback {
+                            player.is_first_batch = true;
+                            player.position = 0;
                         }
                     }
 
@@ -337,17 +473,14 @@ impl Subsystem for LedSubsystem {
                     if vol_arc_countdown > 0 {
                         vol_arc_countdown -= 1;
                         let target = self.volume as f32;
-                        let diff = target - display_volume;
-                        if diff.abs() < 0.15 {
-                            display_volume = target;
-                        } else {
-                            display_volume += diff * 0.35;
-                        }
+                        display_volume = next_volume_light(display_volume, target, turned_by_hand);
                         let fade = (vol_arc_countdown as f32 / 10.0).min(1.0);
-                        let frame = render_volume_arc_smooth(display_volume, self.brightness, fade);
+                        let mut frame = render_volume_arc_smooth(display_volume, self.brightness, fade);
+                        keep_light(&mut frame, look.light);
                         if let Ok(mut mcu) = self.mcu.lock() {
-                            if let Err(e) = mcu.set_led_frames(&[frame], is_first_frame) {
-                                debug!("LED: I2C write failed: {}", e);
+                            match mcu.set_led_frames(&[frame], is_first_frame) {
+                                Ok(_) => self.voice.drawn(look.light),
+                                Err(e) => debug!("LED: I2C write failed: {}", e),
                             }
                             is_first_frame = false;
                         }
@@ -355,29 +488,21 @@ impl Subsystem for LedSubsystem {
                             display_volume = target;
                             self.broadcast_led(&animation);
                         }
+                    } else if look.light != Light::Dark {
+                        if let Ok(mut mcu) = self.mcu.lock() {
+                            match voice.draw(&mut mcu, level, self.brightness, is_first_frame) {
+                                Ok(true) => self.voice.drawn(look.light),
+                                Ok(false) => {}
+                                Err(e) => debug!("LED: I2C write failed: {}", e),
+                            }
+                            is_first_frame = false;
+                        }
                     } else {
                         // .bin file playback takes priority over programmatic animations
                         let mut bin_done = false;
                         if let Some(ref mut player) = bin_playback {
-                            // Only write a batch every ~8 ticks (8 x 33ms = 264ms, matching stock ~280ms timing)
-                            if frame_num.is_multiple_of(8) {
-                                let remaining = player.frames.len() - player.position;
-                                if remaining == 0 {
-                                    if player.repeat {
-                                        player.position = 0;
-                                        player.is_first_batch = true;
-                                    } else {
-                                        bin_done = true;
-                                    }
-                                } else {
-                                    let batch_size = remaining.min(10);
-                                    let batch = &player.frames[player.position..player.position + batch_size];
-                                    if let Ok(mut mcu) = self.mcu.lock() {
-                                        let _ = mcu.set_led_frames(batch, player.is_first_batch);
-                                        player.is_first_batch = false;
-                                    }
-                                    player.position += batch_size;
-                                }
+                            if let Ok(mut mcu) = self.mcu.lock() {
+                                bin_done = matches!(player.play(&mut mcu, frame_num), Ok(Played::All));
                             }
                         }
                         if bin_done {
@@ -394,6 +519,13 @@ impl Subsystem for LedSubsystem {
                                 }
                                 is_first_frame = false;
                             }
+                        }
+                    }
+
+                    if let Some(new) = lights.change() {
+                        info!("Lights: {:?}", new);
+                        if let Ok(mut mcu) = self.mcu.lock() {
+                            let _ = mcu.set_lights(new);
                         }
                     }
 
@@ -419,6 +551,8 @@ impl Subsystem for LedSubsystem {
                             is_first_frame = true;
                         }
                         Some(LedCmd::SetVolume(level)) => {
+                            // The same value again is only an echo of the turn.
+                            turned_by_hand &= level.min(100) == self.volume;
                             self.volume = level.min(100);
                             let _ = self.audio_tx.try_send(AudioCmd::SetVolume(self.volume));
                             vol_arc_countdown = VOL_ARC_FRAMES;
@@ -434,129 +568,13 @@ impl Subsystem for LedSubsystem {
                                     frames.len(),
                                     repeat
                                 );
-                                // Cap persistent looping .bin animations (e.g. L_301_d_micoff)
-                                // so sustained LED heat does not drift the capacitive touch dome
-                                // into firing phantom presses.
-                                let scaled_frames = if repeat {
-                                    frames
-                                        .iter()
-                                        .map(|f| scale_bin_frame(f, PERSISTENT_BIN_THERMAL_SCALE))
-                                        .collect()
-                                } else {
-                                    frames.clone()
-                                };
-                                bin_playback = Some(BinPlayer {
-                                    frames: scaled_frames,
-                                    position: 0,
-                                    repeat,
-                                    is_first_batch: true,
-                                });
-                            } else if name == "L_301_d_micoff" {
-                                // Fallback dim red indicator when stock .bin is absent.
-                                let fallback = LedAnimation::Solid { r: 64, g: 2, b: 2 };
-                                self.broadcast_led(&fallback);
-                                animation = fallback;
-                                frame_num = 0;
-                                bin_playback = None;
-                                is_first_frame = true;
+                                bin_playback = Some(BinPlayer::new(frames, repeat));
                             } else {
                                 info!("LED: animation '{}' not found in cache", name);
                             }
                         }
-                        Some(LedCmd::PlayBinOrFallback {
-                            name,
-                            repeat,
-                            fallback,
-                        }) => {
-                            self.broadcast_led(&fallback);
-                            vol_arc_countdown = 0;
-                            if !name.is_empty() {
-                                if let Some(frames) = cache.get(&name) {
-                                    info!(
-                                        "LED: playing stock {} ({} frames, repeat={})",
-                                        name,
-                                        frames.len(),
-                                        repeat
-                                    );
-                                    bin_playback = Some(BinPlayer {
-                                        frames: frames.clone(),
-                                        position: 0,
-                                        repeat,
-                                        is_first_batch: true,
-                                    });
-                                    continue;
-                                }
-                                debug!(
-                                    "LED: '{}' not in cache, falling back to {:?}",
-                                    name, fallback
-                                );
-                            }
-                            bin_playback = None;
-                            animation = fallback;
-                            frame_num = 0;
-                            is_first_frame = true;
-                        }
-                        Some(LedCmd::UpdateSpeakingLevel(level)) => {
-                            if let LedAnimation::CortanaSpeaking {
-                                level: ref mut cur,
-                            } = animation
-                            {
-                                *cur = level.min(100);
-                            }
-                        }
-                        Some(LedCmd::SetMicMuted(muted)) => {
-                            mic_muted = muted;
-                            vol_arc_countdown = 0;
-                            if muted {
-                                let fallback = LedAnimation::Solid { r: 181, g: 3, b: 3 };
-                                self.broadcast_led(&fallback);
-                                if let Some(frames) = cache.get("L_301_d_micoff") {
-                                    bin_playback = Some(BinPlayer {
-                                        frames: frames.clone(),
-                                        position: 0,
-                                        repeat: true,
-                                        is_first_batch: true,
-                                    });
-                                } else {
-                                    bin_playback = None;
-                                    animation = fallback;
-                                    frame_num = 0;
-                                    is_first_frame = true;
-                                }
-                            } else {
-                                bin_playback = None;
-                                animation = LedAnimation::Off;
-                                frame_num = 0;
-                                is_first_frame = true;
-                                self.broadcast_led(&animation);
-                            }
-                        }
-                        Some(LedCmd::VoiceDone) => {
-                            vol_arc_countdown = 0;
-                            if mic_muted {
-                                let fallback = LedAnimation::Solid { r: 181, g: 3, b: 3 };
-                                self.broadcast_led(&fallback);
-                                if let Some(frames) = cache.get("L_301_d_micoff") {
-                                    bin_playback = Some(BinPlayer {
-                                        frames: frames.clone(),
-                                        position: 0,
-                                        repeat: true,
-                                        is_first_batch: true,
-                                    });
-                                } else {
-                                    bin_playback = None;
-                                    animation = fallback;
-                                    frame_num = 0;
-                                    is_first_frame = true;
-                                }
-                            } else {
-                                bin_playback = None;
-                                animation = LedAnimation::Off;
-                                frame_num = 0;
-                                is_first_frame = true;
-                                self.broadcast_led(&animation);
-                            }
-                        }
+                        Some(LedCmd::Front(front)) => lights.front = front,
+                        Some(LedCmd::Bluetooth(bluetooth)) => lights.bluetooth = bluetooth,
                         Some(LedCmd::SetVolStep(step)) => {
                             self.vol_step = step.clamp(1, 5);
                             debug!("LED: vol_step -> {}", self.vol_step);
@@ -667,6 +685,17 @@ impl Subsystem for LedSubsystem {
 
         Ok(())
     }
+}
+
+/// The ring while the speaker waits for the Bluetooth button: two white lights that circle
+/// opposite each other.
+fn render_waiting_for_press(frame_num: u32) -> [u8; LED_FRAME_SIZE] {
+    let mut frame = [0u8; LED_FRAME_SIZE];
+    let step = (frame_num / 3 % 12) as usize;
+    for led in [step, (step + 6) % 12] {
+        frame[led * 3..led * 3 + 3].fill(255);
+    }
+    frame
 }
 
 /// Render a single animation frame.
@@ -815,8 +844,8 @@ fn render_frame(animation: &LedAnimation, frame_num: u32, brightness: u8) -> [u8
             }
         }
 
-        LedAnimation::CortanaListening => {
-            // Iconic Cortana electric cyan/azure breathing halo + bright pulsing center.
+        LedAnimation::ClassicListening => {
+            // Electric cyan/azure breathing halo + bright pulsing center.
             // Scaled to 45% PWM to avoid thermal drift on the Invoke's capacitive dome.
             let cscale = scale * 0.45;
             let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
@@ -836,8 +865,8 @@ fn render_frame(animation: &LedAnimation, frame_num: u32, brightness: u8) -> [u8
             frame[12 * 3 + 2] = scale_byte(255, cscale);
         }
 
-        LedAnimation::CortanaThinking => {
-            // Signature Cortana dual-arc orbital spin in cyan/cobalt (45% PWM cap).
+        LedAnimation::ClassicThinking => {
+            // Dual-arc orbital spin in cyan/cobalt (45% PWM cap).
             let cscale = scale * 0.45;
             let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
             let pos = (t_ms / 800.0 * 12.0) % 12.0;
@@ -865,8 +894,8 @@ fn render_frame(animation: &LedAnimation, frame_num: u32, brightness: u8) -> [u8
             frame[12 * 3 + 2] = scale_byte((200.0 + 55.0 * core) as u8, cscale);
         }
 
-        LedAnimation::CortanaSpeaking { level } => {
-            // Voice-reactive Cortana bloom: expands from azure to ice-white with speech level (45% PWM cap).
+        LedAnimation::ClassicSpeaking { level } => {
+            // Bloom that follows the voice: expands from azure to ice-white with speech level (45% PWM cap).
             let cscale = scale * 0.45;
             let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
             let env = (*level as f32 / 100.0).clamp(0.0, 1.0);
@@ -886,7 +915,7 @@ fn render_frame(animation: &LedAnimation, frame_num: u32, brightness: u8) -> [u8
             frame[12 * 3 + 2] = scale_byte(255, cscale);
         }
 
-        LedAnimation::CortanaError => {
+        LedAnimation::ClassicError => {
             // Warm coral/violet double pulse over 900ms (45% PWM cap).
             let cscale = scale * 0.45;
             let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
@@ -951,6 +980,15 @@ fn volume_color(level: u8) -> (u8, u8, u8) {
     }
 }
 
+/// Where the volume light goes in the next frame, on its way from `shown` to `target`.
+fn next_volume_light(shown: f32, target: f32, turned_by_hand: bool) -> f32 {
+    let way = target - shown;
+    if way.abs() < 0.15 {
+        return target;
+    }
+    shown + way * if turned_by_hand { FOLLOW_HAND } else { GLIDE }
+}
+
 /// Render a smooth, sub-LED anti-aliased volume arc across the 12 outer ring
 /// LEDs plus a subtle center LED, scaled by `brightness` (0-100) and `fade` (0.0..=1.0).
 fn render_volume_arc_smooth(level: f32, brightness: u8, fade: f32) -> [u8; LED_FRAME_SIZE] {
@@ -985,6 +1023,30 @@ fn render_volume_arc_smooth(level: f32, brightness: u8, fade: f32) -> [u8; LED_F
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_volume_that_changes_all_the_time_never_hides_that_somebody_listens() {
+        for light in [Light::Armed, Light::Listening] {
+            let mut shown = 50.0;
+            // Ten seconds in which somebody turns it from silent to loud and back, over and over.
+            for tick in 0..300 {
+                let target = if tick / 5 % 2 == 0 { 0.0 } else { 100.0 };
+                shown = next_volume_light(shown, target, tick % 2 == 0);
+                for (brightness, fade) in [(100, 1.0), (100, 0.0), (0, 1.0)] {
+                    let mut frame = render_volume_arc_smooth(shown, brightness, fade);
+                    keep_light(&mut frame, light);
+                    assert_eq!(frame[36..], [0, 40, 64], "{light:?} at {shown}");
+                }
+            }
+        }
+        // Nothing else claims that somebody listens.
+        let volume = render_volume_arc_smooth(50.0, 100, 1.0);
+        for light in [Light::Dark, Light::Thinking, Light::Speaking] {
+            let mut frame = volume;
+            keep_light(&mut frame, light);
+            assert_eq!(frame, volume);
+        }
+    }
 
     // ---- scale_byte ----
 
@@ -1139,18 +1201,33 @@ mod tests {
     }
 
     #[test]
-    fn scale_bin_frame_caps_persistent_micoff_brightness() {
-        // Stock L_301_d_micoff uses (0xB5, 0x03, 0x03) across all 13 LEDs.
-        let mut frame = [0u8; LED_FRAME_SIZE];
-        for i in 0..LED_COUNT {
-            frame[i * 3] = 0xB5;
-            frame[i * 3 + 1] = 0x03;
-            frame[i * 3 + 2] = 0x03;
+    fn volume_light_keeps_up_with_a_hand_and_glides_for_a_jump() {
+        const ONE_LED: f32 = 100.0 / 12.0;
+
+        // A quick turn, as measured on a speaker: 10 % in every report, one report every
+        // three frames. The light is there before the next report.
+        let (mut shown, mut target) = (20.0, 20.0);
+        for _ in 0..7 {
+            target += 10.0;
+            for _ in 0..3 {
+                shown = next_volume_light(shown, target, true);
+            }
+            assert!(
+                (target - shown).abs() < ONE_LED / 10.0,
+                "{shown} of {target}"
+            );
         }
-        let scaled = scale_bin_frame(&frame, PERSISTENT_BIN_THERMAL_SCALE);
-        assert!(scaled[0] > 0 && scaled[0] <= 64);
-        assert_eq!(scaled[0], scale_byte(0xB5, PERSISTENT_BIN_THERMAL_SCALE));
-        assert_eq!(scaled[1], scale_byte(0x03, PERSISTENT_BIN_THERMAL_SCALE));
+
+        // A jump from the dashboard takes several small steps and never goes too far.
+        let (mut shown, mut frames) = (10.0, 0);
+        while shown < 90.0 {
+            let next = next_volume_light(shown, 90.0, false);
+            assert!(next > shown && next <= 90.0);
+            assert!(next - shown <= 80.0 * GLIDE + 0.01);
+            shown = next;
+            frames += 1;
+        }
+        assert!((8..=20).contains(&frames), "{frames} frames");
     }
 
     #[test]
@@ -1167,5 +1244,43 @@ mod tests {
         // fade = 0.0 -> completely dark.
         let f_off = render_volume_arc_smooth(50.0, 100, 0.0);
         assert_eq!(f_off, [0u8; LED_FRAME_SIZE]);
+    }
+
+    #[test]
+    fn a_muted_microphone_shows_with_and_without_harmans_file() {
+        let dir = std::env::temp_dir().join(format!("encore-lights-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bright = [0xB5, 0x03, 0x03].repeat(LED_COUNT);
+        std::fs::write(dir.join("L_302_d_wifisetup.bin"), &bright).unwrap();
+
+        // Harman's last firmware has no file for it. The light is there, and it is dim.
+        let cache = AnimationCache::load(&dir);
+        let drawn = cache.get(MIC_OFF).unwrap().clone();
+        assert_eq!(drawn.len(), 1);
+        for led in drawn[0].chunks_exact(3) {
+            assert!((40..=64).contains(&led[0]) && led[1] < 5 && led[2] < 5);
+        }
+
+        // An older one has. The light is the same, and nothing else gets dimmer.
+        std::fs::write(dir.join("L_301_d_micoff.bin"), &bright).unwrap();
+        let cache = AnimationCache::load(&dir);
+        assert_eq!(cache.get(MIC_OFF).unwrap(), &drawn);
+        assert_eq!(cache.get("L_302_d_wifisetup").unwrap()[0].to_vec(), bright);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn scale_bin_frame_caps_persistent_micoff_brightness() {
+        // Stock L_301_d_micoff uses (0xB5, 0x03, 0x03) across all 13 LEDs.
+        let mut frame = [0u8; LED_FRAME_SIZE];
+        for i in 0..LED_COUNT {
+            frame[i * 3] = 0xB5;
+            frame[i * 3 + 1] = 0x03;
+            frame[i * 3 + 2] = 0x03;
+        }
+        let scaled = scale_bin_frame(&frame, PERSISTENT_BIN_THERMAL_SCALE);
+        assert!(scaled[0] > 0 && scaled[0] <= 64);
+        assert_eq!(scaled[0], scale_byte(0xB5, PERSISTENT_BIN_THERMAL_SCALE));
+        assert_eq!(scaled[1], scale_byte(0x03, PERSISTENT_BIN_THERMAL_SCALE));
     }
 }

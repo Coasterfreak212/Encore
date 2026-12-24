@@ -1,6 +1,7 @@
 //! App shell — header, primary nav, hash routing.
 
 use crate::dom;
+use encore_common::service::{Order, Playing, Service, Track};
 use std::cell::Cell;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -166,6 +167,10 @@ fn build_header() -> web_sys::Element {
     let dot = dom::create_el("span");
     dot.set_id("conn-dot");
     dom::set_class(&dot, "conn-dot");
+    // At startup the connection is usually there before this dot is.
+    if crate::state::with(|s| s.connected) {
+        dom::add_class(&dot, "connected");
+    }
     dom::append(&right, &dot);
 
     // Gear button — stopPropagation prevents the document-level
@@ -326,33 +331,13 @@ fn build_mini_bar() -> web_sys::Element {
     {
         let cb = Closure::wrap(Box::new(move |e: web_sys::MouseEvent| {
             e.stop_propagation();
-            let (source, ss_playing, sp_playing) = crate::state::with(|s| {
-                (
-                    crate::state::active_source(s),
-                    s.sendspin_status
-                        .as_ref()
-                        .map(|st| st.is_playing)
-                        .unwrap_or(false),
-                    s.spotify_status
-                        .as_ref()
-                        .map(|st| st.is_playing)
-                        .unwrap_or(false),
-                )
+            let order = crate::state::with(|s| {
+                let front = s.services.in_front()?;
+                let (order, _) = s.services.playing(&front.id).toggle();
+                Some((front.id.clone(), order))
             });
-            if source == "sendspin" {
-                let action = if ss_playing {
-                    encore_common::protocol::SendspinAction::Pause
-                } else {
-                    encore_common::protocol::SendspinAction::Play
-                };
-                crate::ws::send_msg(&encore_common::protocol::ClientMsg::SendspinControl(action));
-            } else {
-                let action = if sp_playing {
-                    encore_common::protocol::SpotifyAction::Pause
-                } else {
-                    encore_common::protocol::SpotifyAction::Play
-                };
-                crate::ws::send_msg(&encore_common::protocol::ClientMsg::SpotifyControl(action));
+            if let Some((id, order)) = order {
+                crate::services::order(&id, order);
             }
         }) as Box<dyn FnMut(_)>);
         play.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())
@@ -370,117 +355,58 @@ thread_local! {
     static MINI_COVER_URL: Cell<Option<String>> = const { Cell::new(None) };
 }
 
-/// Set text content only when it differs (avoids needless DOM writes).
-fn mini_set_text(id: &str, text: &str) {
-    if let Some(el) = dom::get_el(id) {
-        if el.text_content().as_deref() != Some(text) {
-            dom::set_text(&el, text);
-        }
-    }
-}
-
-/// Surgically update the mini now-playing bar from current state.
+/// Shows what the service in front plays, whichever that is.
 ///
-/// Supports both Spotify and Sendspin (Music Assistant) metadata & playback state.
+/// Hidden while there is nothing to show, no connection, or the same on the Stage. The dispatcher
+/// in `ws` calls this directly, as the bar belongs to no page.
 pub fn mini_update() {
     let Some(bar) = dom::get_el("mini-nowplaying") else {
         return;
     };
+    let is_shown = crate::state::with(|s| {
+        let view = s.services.view_front(dom::time_of_day())?;
+        let track = view.playing.track.as_ref()?;
+        let on_stage = s.active_page == "home"
+            && (s.services.shown()).is_some_and(|shown| shown.id == view.service.id);
+        (s.connected && !on_stage).then(|| mini_fill(&bar, view.service, view.playing, track))
+    })
+    .is_some();
+    dom::set_attr(&bar, "aria-hidden", if is_shown { "false" } else { "true" });
+    dom::set_style(&bar, "display", if is_shown { "flex" } else { "none" });
+}
 
-    let (connected, source, meta) = crate::state::with(|s| {
-        let source = crate::state::active_source(s);
-        let meta = if source == "sendspin" {
-            let ss_enabled = s
-                .config
-                .as_ref()
-                .map(|c| c.sendspin_enabled)
-                .unwrap_or(false);
-            s.sendspin_status.as_ref().and_then(|st| {
-                if !ss_enabled || !st.connected || (st.title.is_empty() && !st.is_playing) {
-                    return None;
-                }
-                let title = if st.title.is_empty() {
-                    if st.server_name.is_empty() {
-                        "Music Assistant".to_string()
-                    } else {
-                        st.server_name.clone()
-                    }
-                } else {
-                    st.title.clone()
-                };
-                Some((
-                    title,
-                    st.artist.clone(),
-                    st.artwork_url.clone(),
-                    st.is_playing,
-                ))
-            })
-        } else {
-            let sp_enabled = s.config.as_ref().map(|c| c.spotify_enabled).unwrap_or(true);
-            if sp_enabled {
-                s.track.as_ref().map(|t| {
-                    let playing = s
-                        .spotify_status
-                        .as_ref()
-                        .map(|st| st.is_playing)
-                        .unwrap_or(false);
-                    (
-                        t.title.clone(),
-                        t.artist.clone(),
-                        t.cover_url.clone(),
-                        playing,
-                    )
-                })
-            } else {
-                None
-            }
-        };
-        (s.connected, source, meta)
-    });
+fn mini_fill(bar: &web_sys::Element, service: &Service, playing: &Playing, track: &Track) {
+    dom::set_text_of("mini-title", &track.title);
+    dom::set_text_of("mini-artist", &track.artist);
+    // There is only room for the beginning. The whole text is a tap or a hover away.
+    dom::set_attr(bar, "title", &format!("{}\n{}", track.title, track.artist));
 
-    let Some((title, artist, cover_url, is_playing)) = meta.filter(|_| connected) else {
-        dom::set_attr(&bar, "aria-hidden", "true");
-        dom::set_style(&bar, "display", "none");
-        return;
-    };
-
-    dom::set_attr(&bar, "aria-hidden", "false");
-    dom::set_style(&bar, "display", "flex");
-
-    mini_set_text("mini-title", &title);
-    mini_set_text("mini-artist", &artist);
-
-    // Source glyph: distinct per derived active source (text, never color-only).
-    let glyph = match source {
-        "sendspin" => "\u{25CE}",   // ◎ Sendspin
-        "bluetooth" => "\u{1F4F6}", // antenna bars
-        "voice" => "\u{1F3A4}",     // microphone
-        _ => "\u{266B}",            // notes (Spotify/audio)
-    };
-    mini_set_text("mini-source", glyph);
-
-    // Album thumb: dedupe on URL so we don't re-fetch the image each update.
-    let changed = MINI_COVER_URL.with(|c| {
-        let prev = c.take();
-        let same = prev.as_deref() == Some(cover_url.as_str());
-        c.set(Some(cover_url.clone()));
-        !same
-    });
-    if changed {
-        if let Some(art) = dom::get_el("mini-art") {
-            if cover_url.is_empty() {
-                dom::set_style(&art, "display", "none");
-            } else {
-                dom::set_attr(&art, "src", &cover_url);
-                dom::set_style(&art, "display", "block");
-            }
+    if let Some(el) = dom::get_el("mini-source") {
+        if el.get_attribute("data-source").as_deref() != Some(&service.id) {
+            dom::set_attr(&el, "data-source", &service.id);
+            dom::clear(&el);
+            dom::append(&el, &crate::components::logo(service, true));
         }
     }
 
-    mini_set_text(
-        "mini-playpause",
-        if is_playing { "\u{23F8}" } else { "\u{25B6}" },
-    );
+    // Setting the same address again would load the picture again.
+    let changed = MINI_COVER_URL.with(|c| {
+        let old = c.replace(Some(track.cover.clone()));
+        old.as_ref() != Some(&track.cover)
+    });
+    if let Some(art) = dom::get_el("mini-art").filter(|_| changed) {
+        let is_shown = crate::pages::player::set_picture(&art, &track.cover);
+        dom::set_style(&art, "display", if is_shown { "block" } else { "none" });
+    }
+
+    let (order, allowed) = playing.toggle();
+    let sign = if order == Order::Pause {
+        "\u{23F8}"
+    } else {
+        "\u{25B6}"
+    };
+    dom::set_text_of("mini-playpause", sign);
+    dom::enable("mini-playpause", allowed);
 }
 
 fn build_nav() -> web_sys::Element {
@@ -544,26 +470,8 @@ fn setup_routing() {
 /// Check if setup is required and redirect to wizard if so.
 pub fn check_setup_status() {
     wasm_bindgen_futures::spawn_local(async {
-        let window = dom::window();
-        let origin = dom::api_origin();
-        let url = format!("{}/api/setup", origin);
-
-        let resp_val = match wasm_bindgen_futures::JsFuture::from(window.fetch_with_str(&url)).await
-        {
-            Ok(v) => v,
-            Err(_) => return,
-        };
-        let resp: web_sys::Response = resp_val.unchecked_into();
-        let text_val = match resp.text() {
-            Ok(p) => match wasm_bindgen_futures::JsFuture::from(p).await {
-                Ok(v) => v,
-                Err(_) => return,
-            },
-            Err(_) => return,
-        };
-        let text = match text_val.as_string() {
-            Some(s) => s,
-            None => return,
+        let Ok(text) = crate::link::get("/api/setup").await else {
+            return;
         };
 
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -580,7 +488,7 @@ pub fn check_setup_status() {
                 if let Some(nav) = dom::get_el("primary-nav") {
                     dom::set_style(&nav, "display", "none");
                 }
-                window.location().set_hash("setup").ok();
+                dom::window().location().set_hash("setup").ok();
             } else {
                 crate::state::with_mut(|s| s.setup_complete = true);
             }
@@ -611,10 +519,8 @@ pub fn route() {
     // Tear down every Stage canvas loop on any route change so none survive
     // off-Stage (epoch-cancel pattern; one loop per module).
     crate::graphics::led_ring::stop_animation();
-    crate::graphics::tuner::stop();
-    crate::graphics::ovation::park();
+    crate::pages::player::stop();
     crate::graphics::sound_viz::stop();
-    crate::pages::sendspin::stop_position_timer();
 
     // Stop an in-progress mic test when leaving the Sound tab. Sound's route id
     // is "sound" and it is dispatched directly here (bypassing pages::render), so
@@ -641,7 +547,11 @@ pub fn route() {
         }
     }
 
+    if crate::state::with(|s| s.active_page == "home") && top != "home" {
+        crate::pages::home::leave();
+    }
     crate::state::with_mut(|s| s.active_page = top.clone());
+    mini_update();
 
     let already = TRANSITIONING.with(|t| t.get());
     if already {
@@ -694,6 +604,7 @@ pub fn route() {
 
 /// Render the surface for a parsed route path into `content`.
 fn render_surface(segments: &[String], content: &web_sys::Element) {
+    content.set_scroll_top(0); // or it would start wherever the last page was left
     let top = segments.first().map(|s| s.as_str()).unwrap_or("home");
     match top {
         "settings" => crate::pages::settings::render(&segments[1..], content),

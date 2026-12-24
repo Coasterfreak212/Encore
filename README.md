@@ -15,17 +15,15 @@
 
 <p align="center"><b>Community firmware for the Harman Kardon Invoke smart speaker.</b></p>
 
-**FORK NOTE: This is a fork of the original ScottNorton Encore project. It houses modifications that I have made for my own personal fork of the firmware. I will be submitting features to be pulled into the main repo for review and induction into being officially supported!- Coasterfreak212**
-
 The Invoke was a Cortana speaker sold by Harman Kardon starting in 2017. Microsoft retired
 Cortana in January 2021 and a final OTA update reduced the speaker to basic Bluetooth. The
 hardware underneath is still good: three drivers, a 7-microphone array, a SHARC DSP, and a
 dual-core ARM SoC.
 
 Encore replaces the stock software with a single open-source Rust binary. It adds Spotify
-Connect, Music Assistant (Sendspin), Bluetooth with aptX HD, multi-room playback, Home
-Assistant integration, optional WireGuard remote access, and a web dashboard served from
-the speaker itself. All of it runs on the speaker; there is no companion cloud service.
+Connect, Bluetooth with aptX HD, Music Assistant, multi-room playback, Home Assistant
+integration, and a web dashboard served from the speaker itself. All of it runs on the speaker;
+there is no companion cloud service.
 
 > By flashing this firmware you accept the risks and terms described in [LEGAL.md](LEGAL.md),
 > which also covers trademarks, reverse engineering disclosures, and your rights as a device owner.
@@ -41,11 +39,13 @@ the device works and pick up where the current work stops.
 
 | Area | Status |
 |------|--------|
-| Spotify Connect, Music Assistant (Sendspin), Bluetooth A2DP, web dashboard, LED ring, OTA updates | Working on real hardware |
-| Multi-speaker groups, WireGuard VPN, desktop/Android app | Implemented, lightly tested |
-| Home Assistant (MQTT) | Proof of concept: tested against a live Home Assistant instance with a single speaker. Group entities untested |
-| Wyoming voice satellite | Working end-to-end with Home Assistant Assist (`openWakeWord`, `assist_satellite.announce`, mDNS discovery, Cortana LED ring). See [docs/voice-assistant.md](docs/voice-assistant.md) |
-| Wake word detection | Framework only. The built-in detector is a stub that never triggers; it needs a real engine |
+| Spotify Connect, Bluetooth A2DP, web dashboard, LED ring, OTA updates | Working on real hardware. The new rule for pairing phones and the fixes for Bluetooth at 48 kHz still need a try with real phones |
+| Multi-speaker groups, desktop/Android app | Implemented, lightly tested |
+| WireGuard VPN | Written, but it **can't start on a speaker yet**: it insists on a firewall rule that the stock kernel doesn't support |
+| Music Assistant | Implemented. Tested with the library that Music Assistant is built on, **not yet with a real Music Assistant** |
+| Home Assistant (MQTT) | Proof of concept: an earlier version was tested against a live Home Assistant instance with a single speaker, the current one only against a stand-in for the broker. Group entities untested |
+| Voice assistant | Implemented. Tested with the libraries that Home Assistant uses, **not yet with a real Home Assistant** |
+| Wake word detection | Up to Home Assistant. Encore has no detector of its own |
 | Linux 6.1 kernel via kexec | Research in progress, documented in [docs/kernel-porting.md](docs/kernel-porting.md) |
 
 Bug reports from other hardware are among the most useful contributions this project can get.
@@ -69,29 +69,35 @@ now is to be a foundation other people can learn from and build on.
 
 ### Spotify Connect
 
-The Invoke appears as a Spotify Connect device on your network, built on
-[librespot](https://github.com/librespot-org/librespot). Open Spotify on any device, pick
-the speaker, and play.
+Open Spotify on any device, pick the speaker, and play, in up to lossless quality. Encore uses
+[Soloist](https://developer.spotify.com/personal/documentation/soloist), Spotify's own player
+for devices like this. You need Premium and a free key from Spotify, and the dashboard walks you
+through it in about two minutes.
 
-### Music Assistant (Sendspin)
-
-Native [Sendspin](https://www.sendspin-audio.com/) RC1 player for
-[Music Assistant](https://www.music-assistant.io/) (2.10+). Off by default; once
-enabled, auto-discovered over mDNS (`_sendspin._tcp`), with Noise `KKpsk2` encryption,
-2D Kalman clock synchronization, 48 kHz / 44.1 kHz PCM playback, encrypted `artwork@v1`
-album art, track metadata, bidirectional volume/mute sync, and full transport controls
-on the web dashboard. See [docs/sendspin.md](docs/sendspin.md).
+The speaker loads the player into RAM at every start and runs it there, locked away from
+everything else. Nothing but your login is written to the flash, so it doesn't wear out. See
+[Spotify](docs/spotify.md).
 
 ### Bluetooth A2DP
 
 Stream from any Bluetooth device. Encore supports aptX HD, aptX, and SBC. The Bluetooth stack
 talks to the kernel directly over raw HCI/L2CAP sockets, with no BlueZ daemon on the device.
 
+The first phone can pair right away. After that, **press the Bluetooth button** on the speaker, or
+**Pair a new phone** on the Bluetooth page, and new phones can find the speaker for two minutes. At
+all other times they can't see it or connect to it. Paired phones connect whenever you like.
+
+### Music Assistant
+
+The speaker shows up in [Music Assistant](https://www.music-assistant.io/) by itself and plays in
+time with other speakers there, over [Sendspin](https://www.sendspin-audio.com/). It is off until
+you switch it on. See [Music Assistant](docs/sendspin.md).
+
 ### Web Dashboard
 
 A single-page app compiled to WebAssembly, embedded in the firmware binary, and served from
 the speaker. Setup wizard, network configuration, Bluetooth pairing, EQ, LED animation editor,
-Spotify and Sendspin controls, speaker grouping, logs, and OTA updates all live here. It also installs as
+switches for the music services, speaker grouping, logs, and OTA updates all live here. It also installs as
 a PWA on a phone or desktop, and it comes in dark and light themes or follows your device.
 
 <p align="center">
@@ -102,13 +108,13 @@ a PWA on a phone or desktop, and it comes in dark and light themes or follows yo
   <img src="docs/screenshots/stage-phone-dark.png" width="24%" alt="Stage on a phone, dark theme">
   <img src="docs/screenshots/sound-phone-dark.png" width="24%" alt="Sound on a phone, dark theme">
   <img src="docs/screenshots/lights-phone-dark.png" width="24%" alt="Lights on a phone, dark theme">
-  <img src="docs/screenshots/settings-phone-dark.png" width="24%" alt="Settings on a phone, dark theme">
+  <img src="docs/screenshots/services-phone-dark.png" width="24%" alt="Services on a phone, dark theme">
 </p>
 <p align="center">
   <img src="docs/screenshots/stage-phone-light.png" width="24%" alt="Stage on a phone, light theme">
   <img src="docs/screenshots/sound-phone-light.png" width="24%" alt="Sound on a phone, light theme">
   <img src="docs/screenshots/lights-phone-light.png" width="24%" alt="Lights on a phone, light theme">
-  <img src="docs/screenshots/settings-phone-light.png" width="24%" alt="Settings on a phone, light theme">
+  <img src="docs/screenshots/services-phone-light.png" width="24%" alt="Services on a phone, light theme">
 </p>
 
 <sub>Captured from the dashboard's demo mode: add <code>?demo</code> to its URL and it fills in
@@ -128,34 +134,46 @@ channels to form pairs. See [docs/groups.md](docs/groups.md).
 
 ### Home Assistant (experimental)
 
-> Proof-of-concept stage: tested against a live Home Assistant instance with a single
-> speaker. The group-related entities have not been tested. Feedback is welcome.
+> Proof-of-concept stage: an earlier version was tested against a live Home Assistant instance
+> with a single speaker. The group-related entities have not been tested. Feedback is welcome.
 
-MQTT integration with auto-discovery. The speaker registers as a media player, light
-(LED ring), and sensors in Home Assistant. See [docs/home-assistant.md](docs/home-assistant.md).
+MQTT integration with auto-discovery. The speaker shows up as a light (the LED ring), a volume
+control, a switch for group mode, and sensors in Home Assistant. See [docs/home-assistant.md](docs/home-assistant.md).
 
-### Wyoming Voice Satellite (experimental)
+### Voice Assistant (experimental)
 
-> Implemented but not yet validated against a live Home Assistant instance.
+> Not yet tried with a real Home Assistant.
 
-The speaker runs a [Wyoming protocol](https://www.home-assistant.io/integrations/wyoming/)
-satellite on port 10700. Microphone audio comes from the DSP's beamformed output through a
-native ALSA capture path. Speech-to-text and text-to-speech run on your Home Assistant server.
+Talk to Home Assistant with the wake word you choose there, or with the button on top. It also reads
+out announcements, rings when a timer is over, and can ask you something back. The connection is
+encrypted. The microphones are off unless you switch this on, and
+the ring always shows when Home Assistant can hear you. See [docs/voice-assistant.md](docs/voice-assistant.md).
 
 ### LED Ring
 
-Control of 13 RGB LEDs (12 ring + 1 center) at 30 fps through the MCU, plus the Bluetooth
-indicator LED via a separate MCU command. Built-in animations, a custom frame-sequence editor
-in the dashboard, and Home Assistant access for notification effects.
+Control of 13 RGB LEDs (12 ring + 1 center) at 30 fps through the MCU. Built-in animations, a
+custom frame-sequence editor in the dashboard, and Home Assistant access for notification effects.
+
+The two other lights work as they did in the original firmware:
+
+| Light | Shows | Means |
+|-------|-------|-------|
+| Front | White | Connected and ready |
+| Front | Amber | Starting, or no connection to your WiFi |
+| Front | Amber, blinking fast | The speaker's own WiFi is waiting for you to set it up |
+| Front | White, blinking fast | An update is being installed. Don't unplug the speaker |
+| Bluetooth button | On | A phone is connected |
+| Bluetooth button | Blinks slowly | Waiting for a new phone, for two minutes. Press the button to start, and again to stop |
 
 ### Network
 
 First boot brings up a setup AP (`Invoke-XXXX`, unique per device). A captive portal opens
 the dashboard, you enter WiFi credentials, and the speaker joins your network and announces
-itself as `encore.local` via mDNS. WireGuard
-([boringtun](https://github.com/cloudflare/boringtun)) is available for remote access. A USB
-RNDIS gadget exposes the speaker at `10.55.55.1` over a USB cable, independent of WiFi, for
-setup and recovery (see [docs/usb-access.md](docs/usb-access.md)).
+itself as `encore.local` via mDNS, or under the name you give it. A USB RNDIS gadget exposes
+the speaker at `10.55.55.1` over a USB cable, independent of WiFi, for setup and recovery (see
+[docs/usb-access.md](docs/usb-access.md)). Remote access with WireGuard
+([boringtun](https://github.com/cloudflare/boringtun)) is written, but can't start on a speaker
+yet.
 
 ### Recovery
 
@@ -185,37 +203,42 @@ it; you shouldn't either.
 
 Encore is one statically linked ARM binary (musl) that manages a set of async subsystems
 on the Invoke's dual-core Cortex-A7. Measured on the developer's device, idle usage sits
-around 40 MB of RAM and a few percent CPU, and Spotify playback at maximum quality averages
-about 20% across both cores.
+around 40 MB of RAM and a few percent CPU. Spotify's player is a program of its own and comes
+on top of that while Spotify is set up.
 
-| Subsystem | Purpose | Auto-Restart |
+| Subsystem | Purpose | Always restarts |
 |-----------|---------|:---:|
 | MCU | I2C hardware control: touch ring, DAC, IO expander, DSP firmware upload | |
 | Audio | Direct ALSA PCM (48 kHz, 32-bit stereo), lock-free mixer, capture path, resampler | Yes |
 | Network | WiFi (wpa_supplicant), access point, firewall, mDNS | Yes |
 | Web | HTTPS server, REST API, WebSocket, embedded WASM dashboard | Yes |
 | Watchdog | SoC hardware watchdog, 10 s pet interval (the MCU has no watchdog of its own) | Yes |
-| Spotify | Spotify Connect via librespot | |
-| Sendspin | Music Assistant Sendspin RC1 audio player (port 8928, Noise `KKpsk2`, clock sync) | |
+| Services | The socket that Spotify, Bluetooth, and Music Assistant plug into: whose turn it is, and who gets the button | Yes |
+| Spotify | Spotify Connect through Spotify's own player, run from RAM in a sandbox | |
 | Bluetooth | A2DP sink: aptX HD, aptX, SBC over raw kernel sockets | |
-| Wyoming | Voice satellite (TCP port 10700), mic streaming | |
+| Sendspin | Player for Music Assistant, in time with other speakers | |
+| Voice | Voice assistant for Home Assistant, over ESPHome's encrypted API (TCP port 6053) or the Wyoming protocol (10700) | |
 | Home Assistant | MQTT bridge with auto-discovery | |
 | VPN | WireGuard tunnel via boringtun | |
-| LED | Ring animations at 30 fps, MCU button events | |
+| LED | Ring animations at 30 fps, the two other lights, buttons and volume ring | |
 | Group | Multi-speaker synchronized playback | |
-| Wake Word | Detection framework (stub detector, needs an engine) | |
+| Sense | Optional: reports to Home Assistant whether the room is quiet, active, or loud | |
 
-Subsystems marked auto-restart recover from crashes automatically. The audio mixer is
-lock-free (ring buffers, no mutexes on the real-time path) and mixes five sources with
-automatic ducking during voice playback.
+Every subsystem is started again after a crash. Those marked here always are, the others up to three
+times. After that, the Health page has a **Restart** button for most of them. The audio mixer is
+lock-free (ring buffers, no mutexes on the real-time path). Music gets quieter while the voice
+assistant speaks, and Spotify pauses.
 
 ```
 encore/                   Rust workspace
   crates/
     encore-firmware/      On-device binary (ARM musl)
     encore-common/        Shared types: config schema, WebSocket protocol
+    encore-pulse/         The sound library that Spotify's player finds, leading to Encore
+    encore-audio-link/    What that library and Encore say to each other
     encore-wasm/          WASM dashboard, served from the device or wrapped by the app
     encore-app/           Desktop/mobile app, Tauri v2 wrapper
+    encore-link/          The app's encrypted connection to a speaker
   web/                    PWA shell: HTML, manifest, service worker, icons
 rootfs/                   Filesystem overlay merged onto the stock rootfs at build
 tools/                    C source for boot helpers (i2c_mute)
@@ -236,7 +259,7 @@ uboot/                    USB-boot files go here (user-supplied, see flashing gu
 | **DSP** | Analog Devices ADSP-21489 SHARC @ 450 MHz, firmware uploaded over SPI at every boot |
 | **Wireless** | Marvell 88W8887: dual-band WiFi (STA+AP) and Bluetooth 4.1 + BLE |
 | **Controls** | Volume ring (infinite rotation), touch surface (tap/hold), mic mute, Bluetooth and reset buttons |
-| **LEDs** | 15 RGB total: 13 frame-controlled, Bluetooth indicator via MCU command, 1 not yet mapped |
+| **LEDs** | 13 RGB (12 ring + 1 center), front light in amber and white, light at the Bluetooth button |
 | **MCU** | TI MSP430FR5739 (FRAM), I2C slave for LEDs, buttons, and touch input |
 | **Kernel** | Linux 3.8.13, RSA-signature-verified on NAND. Replaceable at runtime via the [kexec module](docs/kexec-method.md) (research in progress) |
 
@@ -250,7 +273,7 @@ assignments, and audio signal path.
 - A Harman Kardon Invoke (any revision)
 - A computer with Linux or [WSL2](https://learn.microsoft.com/en-us/windows/wsl/install) (Ubuntu) for firmware packaging
 - A USB-A to USB Mini-B cable (first flash only)
-- [Rust](https://rustup.rs/) with `cargo-zigbuild` and `wasm-pack`
+- [Rust](https://rustup.rs/) with `cargo-zigbuild` and `wasm-pack`, and Python 3
 
 ### Build
 
@@ -270,10 +293,12 @@ which is not distributed in this repo. The [flashing guide](docs/flashing.md) ex
 to get it and how to set up the `uboot/` directory. After the first flash, updates are over
 the air:
 
-1. Open the dashboard's Update tab
-2. Upload `rootfs.squashfs` for a full system update, or just the Encore binary for a
-   firmware-only update
+1. In the dashboard, open **Settings > System > Firmware update**
+2. Upload `rootfs.squashfs` for a full system update, or just the Encore binary for a quicker one
 3. The speaker flashes itself and reboots
+
+Coming from version 0.1? Read [what to do after the update](docs/flashing.md#updating-from-01-to-02):
+Spotify needs a new setup, for example.
 
 ### First Boot
 
@@ -284,13 +309,17 @@ the air:
 
 Alternatively, connect a USB cable from your computer to the speaker's USB Mini-B port. The
 speaker comes up as a USB network adapter at `10.55.55.1` with the dashboard at
-`http://10.55.55.1/` and SSH at `root@10.55.55.1`. This needs no WiFi and comes up at boot,
+`http://10.55.55.1/` and SSH at `root@10.55.55.1` (port 2222, password `ridiculous`). This needs no WiFi and comes up at boot,
 so it also works as a recovery path when WiFi or the access point is down. See
 [docs/usb-access.md](docs/usb-access.md).
 
-Root SSH is available at the speaker's IP (user `root`, password `ridiculous`). The
-credentials are the same on every Encore device, so change the password if your network
-isn't trusted. See [SECURITY.md](.github/SECURITY.md).
+Over the WiFi, root SSH stays closed until you set a password for the speaker, during setup or later in the
+dashboard under **Settings > System > About**. The speaker asks you to confirm it with a long
+press of its Bluetooth button. See [SSH access](docs/troubleshooting.md#ssh-access).
+
+If your speaker already ran an older Encore, it keeps accepting the password every speaker
+used to have, `ridiculous`, until you set your own. Please do: anyone on your network can log
+in with the old one.
 
 ### Going Back to Stock
 
@@ -305,11 +334,13 @@ Guides for using and building Encore:
 | Guide | |
 |-------|-|
 | [Build Guide](docs/build-guide.md) | Toolchain setup, end-to-end build |
-| [Flashing](docs/flashing.md) | USB boot, OTA updates, recovery |
+| [Flashing](docs/flashing.md) | USB boot, OTA updates, updating from 0.1, recovery |
 | [USB Access](docs/usb-access.md) | Reach the speaker over USB at `10.55.55.1` (dashboard, SSH, recovery) |
 | [Configuration](docs/config-reference.md) | Complete config.toml reference |
-| [Music Assistant (Sendspin)](docs/sendspin.md) | Sendspin RC1 setup, dashboard controls, sync delay |
+| [Spotify](docs/spotify.md) | Setup, what to do when it doesn't work, how it works |
+| [Music Assistant](docs/sendspin.md) | The same for Music Assistant |
 | [Home Assistant](docs/home-assistant.md) | MQTT setup, entities, example automations |
+| [Adding a service](docs/plugins.md) | How music services plug in, and how to add one |
 | [Groups](docs/groups.md) | Multi-speaker playback setup |
 | [Desktop & Mobile App](docs/app.md) | App usage and builds |
 | [Troubleshooting](docs/troubleshooting.md) | Common issues, crash diagnostics, recovery |
@@ -327,19 +358,36 @@ extend the platform:
 | [Kernel Porting](docs/kernel-porting.md) | Boot security analysis, Linux 6.1 porting status |
 | [Kexec Method](docs/kexec-method.md) | Runtime kernel replacement, research log |
 | [Porting Status](docs/encore-porting-status.md) | Stock component cross-reference audit |
+| [Feature Gaps](docs/feature-and-hardware-gaps.md) | What the original firmware does that Encore doesn't |
 
 ## Credits
 
-Built on [librespot](https://github.com/librespot-org/librespot),
-[Tokio](https://tokio.rs/) and [Axum](https://github.com/tokio-rs/axum),
+Built on [Tokio](https://tokio.rs/) and [Axum](https://github.com/tokio-rs/axum),
 [boringtun](https://github.com/cloudflare/boringtun),
 [wasm-pack](https://rustwasm.github.io/wasm-pack/), and [Zig](https://ziglang.org/) for
 cross-compilation.
+
+Thanks to [librespot](https://github.com/librespot-org/librespot), which brought Spotify to the
+Invoke in the first place and carried it until Spotify opened a way of its own.
 
 Thanks to [coggy9](https://github.com/coggy9)'s
 [HKHacking](https://github.com/coggy9/HKHacking) repo and community for the early
 groundwork, and to Harman for publishing the GPL kernel source, which made serious firmware
 work on this device possible.
+
+Thanks to everyone who has sent in fixes and features:
+
+- [SoyG](https://github.com/SoyG): Bluetooth sound over SBC, aptX, and aptX HD, Wi-Fi at boot, and
+  Home Assistant settings that survive a restart
+- [Coasterfreak212](https://github.com/Coasterfreak212): the player for Music Assistant, live
+  Health and Logs pages, the version check before an update, and the smooth volume ring
+- [sp45m](https://github.com/sp45m): the firmware update page, and Wi-Fi at boot in images built
+  on Linux
+- [Saied Tahaghoghi](https://github.com/saiedtahaghoghi): found and fixed the Home Assistant
+  settings bug independently
+- [mikefarinha](https://github.com/mikefarinha): the
+  [report](https://github.com/ScottNorton/Encore/issues/29) that led to the right speed and steady
+  sound over Bluetooth
 
 ## Contributing
 
@@ -347,15 +395,15 @@ Contributions are welcome: code, documentation, testing on other hardware revisi
 hardware discoveries. See [CONTRIBUTING.md](CONTRIBUTING.md). Areas where help matters most:
 
 - **Audio sources**: AirPlay, DLNA, Chromecast Audio
-- **Wake word**: the detection framework needs a real engine (openWakeWord or similar)
+- **Wake word**: a detector that runs on the speaker itself (openWakeWord or similar)
 - **DSP**: custom audio processing on the ADSP-21489 (the toolchain for it is in this repo)
 - **Testing**: Home Assistant and Wyoming end-to-end validation, other hardware revisions
 
 ## Legal
 
 This is an independent community project. It is not affiliated with, endorsed by, or
-associated with Harman International, Samsung, or Microsoft. No proprietary firmware is
-distributed in this repository; the build process requires the user's own copy of the stock
+associated with Harman International, Samsung, Microsoft, or Spotify. No proprietary firmware
+is distributed in this repository; the build process requires the user's own copy of the stock
 firmware image. See [LEGAL.md](LEGAL.md) for trademark notices, reverse engineering
 disclosures, and third-party attribution.
 
@@ -370,6 +418,6 @@ that it will be useful, but without any warranty. The documentation in `docs/` i
 under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 
 The stock firmware itself (the kernel image, the bootloader, and the vendor's userland) is not
-in this repository. A few pieces from other projects are, each under its own license: the
-Bluetooth codecs, the dashboard font, the USB gadget kernel modules, and some Marvell WLAN
-configuration files. [LEGAL.md](LEGAL.md) lists them and says where their source is.
+in this repository, and neither are Spotify's player and logo. A few pieces from other projects are, each under its own license: the
+Bluetooth codecs, the dashboard font, the USB gadget kernel modules, some Marvell WLAN
+configuration files, and the Gradle wrapper for the Android app. [LEGAL.md](LEGAL.md) lists them and says where their source is.

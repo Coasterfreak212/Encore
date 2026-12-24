@@ -1,94 +1,130 @@
-# Voice Satellite (ESPHome & Wyoming)
+# Voice Assistant
 
-Encore turns the Harman Kardon Invoke into a Home Assistant Assist voice satellite with automatic music ducking, timers, announcements, and optional voice-reactive LED ring animations. Two mutually exclusive protocols are supported (both **off by default**):
+Talk to [Home Assistant](https://www.home-assistant.io/voice_control/) with this speaker: ask
+something, switch the lights, set a timer, or have announcements read out. The speaker is only the ear
+and the mouth. Home Assistant finds the wake word, understands what you say, and answers.
 
-- **ESPHome Native API (`_esphomelib._tcp`, recommended):** Full Home Assistant Assist Satellite support including `ask_question`, `start_conversation`, `continue_conversation`, announcements, timers, and early streaming TTS — protected by mandatory `Noise_NNpsk0_25519_ChaChaPoly_SHA256` encryption.
-- **Wyoming Protocol (`_wyoming._tcp`, legacy/opt-in):** Simple TCP satellite protocol requiring an explicit **Allowed Home Assistant IP** before the listen port opens.
+> The first version of this, by [Coasterfreak212](https://github.com/Coasterfreak212), was used with a
+> real Home Assistant. It has been rebuilt since then. That is tested with the libraries Home Assistant
+> uses itself, but not yet with a real Home Assistant.
 
-Only one protocol listens or advertises over mDNS at a time.
+## What It Hears, and Who Gets It
 
----
+**While Home Assistant waits for its wake word, it hears what is said near the speaker, all the time.**
+The speaker can't find the wake word itself, so the sound has to go to your Home Assistant for that.
 
-## ESPHome Voice Satellite (Recommended)
+- **It is off** until you switch it on and make a key for your Home Assistant. Without the key, nothing
+  can connect.
+- **You can see it.** One dim blue light in the middle stays on for as long as Home Assistant waits for the wake
+  word. While you talk to it, the whole ring moves. The speaker checks what the ring really shows: if
+  that light isn't on, no sound leaves the speaker.
+- **The mute button on the back** switches the microphones off, whatever Home Assistant wants. The
+  ring is red then.
+- **Only speech is sent**, by default. While the room is quiet, nothing goes out. That saves network
+  traffic, but it isn't a filter: whatever anybody says is sent, and so is a television.
+- **Nobody can start it from afar.** The dashboard has no button to talk, because it has no login:
+  everyone in your network could listen in. Home Assistant can only open the microphones after its
+  wake word, or after a question of its own.
+- **What you say isn't written down here.** The log and the dashboards don't show it. What Home
+  Assistant does with it is up to its settings.
 
-### How It Works
-Encore runs an ESPHome Native API server (default TCP port `6053`) with mandatory Noise encryption and advertises `_esphomelib._tcp` over mDNS. It exposes:
+**The key** protects the connection, which is encrypted. The speaker only makes one, or a new one, after
+a long press of its Bluetooth button, because the dashboard has no login. The page that asked for it
+shows it once. After that, nobody can look it up, and it is neither in the settings file nor in the log.
+A factory reset deletes it.
 
-- **Assist Satellite features (`0x3D`):** `VOICE_ASSISTANT | API_AUDIO | TIMERS | ANNOUNCE | START_CONVERSATION` (`SPEAKER` is intentionally off so Home Assistant serves native 48 kHz mono S16_LE PCM WAV and supports early LLM-to-TTS streaming).
-- **Scoped `media_player` entity:** Named after the speaker alone, exposing `VOLUME_SET | VOLUME_MUTE | PLAY_MEDIA | STOP | MEDIA_ANNOUNCE` while intentionally omitting `PLAY`/`PAUSE`/`NEXT`/`PREVIOUS` so area-wide music commands do not collide with Sendspin or Music Assistant.
-- **Preannounce fallback:** If you disable the HA `media_player` entity and Home Assistant sends a non-WAV `preannounce.mp3`, Encore plays a built-in two-note chime locally.
-- **HA-side wake word + Push-to-Talk:** Home Assistant runs wake-word detection (e.g., `openWakeWord`) over API audio, keeping on-device wake words pluggable in the future. Long-press the top button or click **Push to Talk** in the dashboard to trigger listening directly.
+**With Wyoming,** the other kind of connection, there is no key, and nothing is encrypted. All that the
+speaker can check is the address of your Home Assistant, which is not a password: everyone who can open
+the dashboard can change it. So only use that in a network that you trust.
 
-### Setup Guide
-1. Open the Encore WebUI (**Settings → Integrations → Voice Satellite**).
-2. Select **ESPHome**.
-3. Under **Noise Encryption Key**, click **Generate New Key** (or paste your own base64 32-byte key). The generated key is displayed **once** in a selectable field and stored owner-only (`0600`) at `/lsync/encore/esphome_key` — never in `config.toml`, logs, or WebSocket broadcasts.
-4. Copy the key, toggle **Enabled** on, optionally set **Allowed Home Assistant IP** for extra defense-in-depth, and click **Save**.
-5. In Home Assistant (**Settings → Devices & Services**), your Invoke appears automatically under **ESPHome** (or add it manually with the speaker IP and port `6053`).
-6. When prompted for the encryption key, paste the base64 key from step 3.
-7. Open the discovered device and choose your preferred Assist pipeline (with `openWakeWord`, Whisper / HA Cloud, Piper / HA Cloud).
+**What the key can't do:** everyone who can open the dashboard can also switch the speaker from ESPHome
+to Wyoming, with an address of their own. You would see the light on the ring, and Home Assistant would
+lose the connection. The mute button on the back works in any case.
 
-### Security & Networking Notes
-- **Port stays closed when off or unkeyed:** Encore never binds TCP `6053` unless voice is enabled with ESPHome selected and a valid non-zero 32-byte key exists.
-- **SSRF-safe TTS & announcement fetching:** Incoming HTTP/HTTPS WAV URLs are pinned directly to the authenticated Home Assistant peer IP (no DNS lookups, no redirects, loopback/link-local/mismatched IPs blocked, 16 MiB cap).
-- **Port 8123 / DuckDNS HTTPS:** When Home Assistant serves TTS over `https://your-host.duckdns.org:8123/...`, Encore connects directly to the authenticated HA LAN peer IP while validating TLS against `webpki-roots` using the URL hostname as SNI. If your certificate is self-signed or your router intercepts port `8123` differently, use Home Assistant's **Internal URL** over HTTP on your LAN.
-- **Factory reset** deletes `/lsync/encore/esphome_key`.
+## Setting It Up
 
----
+**1. In Home Assistant,** under **Settings > Voice assistants**, open your assistant and choose what
+turns speech into text and text into speech. For the wake word, install the **openWakeWord** add-on and
+choose a word there. Without one, you can still hold the button to talk.
 
-## Wyoming Voice Satellite (Legacy / Opt-in)
+**2. On the speaker,** open **Settings > Services** and switch on **Voice assistant**. Press **Make a new
+key**, and then hold the Bluetooth button on the speaker until the page shows the key. Leave the page
+open: it shows the key only this once.
 
-1. Open **Settings → Integrations → Voice Satellite** and select **Wyoming**.
-2. Set **Allowed Home Assistant IP** to your Home Assistant server's IPv4 address (required — port `10700` stays closed until this is set).
-3. Toggle **Enabled** on and click **Save**.
-4. In Home Assistant (**Settings → Devices & Services**), add the discovered **Wyoming Protocol** device (via `_wyoming._tcp`) or enter the speaker IP and port `10700`.
+**3. Back in Home Assistant,** under **Settings > Devices & services**, the speaker shows up as
+**ESPHome**. If it doesn't, add that integration by hand, with the speaker's IP address and port 6053.
+Home Assistant then asks for the key.
 
----
+Better still, also enter the IP address of your Home Assistant on the speaker. Then nothing else can
+connect, even with the key, and no other device can get in the way by trying. The speaker talks to one
+Home Assistant at a time, so don't give the key to two of them: they would keep throwing each other out. Give Home Assistant a fixed address in your router in that case, because
+this stops working if it changes.
 
-## Controls & Interactions
+The card on the speaker's Services page then says **Ready for the wake word**.
 
-| Action | Behavior |
+### ESPHome or Wyoming
+
+Both do the same for you, but ESPHome does more, so it is what you get if you don't choose.
+
+| | ESPHome | Wyoming |
+|---|---|---|
+| Encrypted | Yes, with a key | No |
+| Can ask you something back, and hears the answer | Yes | No |
+| Home Assistant sets the volume | Yes | No |
+| Answers begin while a language model is still thinking | Yes | It depends on the voice |
+| Shows up in Home Assistant as | ESPHome, port 6053 | Wyoming Protocol, port 10700 |
+
+For Wyoming, choose it as the **Connection** and enter the address of your Home Assistant. That is
+needed there. If you had voice switched on before there was a choice, it stays with Wyoming.
+
+With ESPHome, Home Assistant also gets a player for this speaker. It sets the volume and plays
+announcements, but no music: that is what Spotify, [Music Assistant](sendspin.md) and Bluetooth are for.
+
+## Using It
+
+| | |
 |---|---|
-| **Say your wake word** | Ducks music, starts listening, runs your Assist pipeline, and speaks the response. |
-| **Push to Talk** (top long-press or WebUI button) | Immediately starts an ASR-only turn without waiting for the wake word, then re-arms hands-free wake word afterward. |
-| **Follow-up / `ask_question` / `start_conversation` / `continue_conversation`** *(ESPHome)* | Automatically re-opens the microphone with `USE_VAD` after TTS/announcement playback completes so you can reply naturally. |
-| **Tap any button while speaking** | Immediately stops TTS/announcement playback, reports completion to Home Assistant, restores ducked music, and re-arms wake word. |
-| **Tap any button during a timer alert** | Dismisses the looping timer chime and returns to idle. |
+| **Say the wake word** | The music gets quieter, and it listens. |
+| **Hold the button on top** | The same without the wake word. |
+| **Touch the top while it listens or thinks** | It forgets about it. With Wyoming, Home Assistant is gone for a few seconds then, because it can't be stopped in any other way. |
+| **Touch the top while it speaks** | It stops. |
+| **Hold the button while it speaks** | It stops, and listens to you. |
+| **Touch the top while a timer rings** | The timer stops. It does so by itself after a minute. |
 
----
+Spotify's music pauses while you talk, because it may not be mixed with other sound. Spotify also can't
+be [controlled by voice](spotify.md#good-to-know).
 
-## LED Ring Styles
+## The Ring
 
-Encore supports two LED styles selectable in **Settings → Integrations**:
+You can choose between two looks:
 
-- **`"stock"` (default):** Uses the Invoke's stock `.bin` animations with automatic fallback to procedural ring animations if a file is missing.
-- **`"classic"`** (also accepts legacy `"cortana"`): Voice-reactive cyan/sky-blue ring animations (`Listening`, `Thinking`, envelope-scaled `Speaking`, and `Error`) with matching live previews on the **Lights** page.
+- **Harman's.** Harman's last firmware no longer has the files for listening, thinking,
+  speaking and the timer. If yours doesn't, you see the classic ring instead.
+- **Classic.** Blue lights that breathe while it listens, circle while it thinks, and follow the
+  voice while it speaks. The Lights page shows them.
 
----
+## If Something Doesn't Work
 
-## Configuration
+| What you see | What to do |
+|---|---|
+| **One more step** | The key or the address of your Home Assistant is missing. The text next to it says which. |
+| **Home Assistant says that the key is wrong** | Make a new one, and enter it there. |
+| **Waiting for Home Assistant** | Look in the [log](troubleshooting.md). If it says that only another address may connect, that is the one Home Assistant really has. With "a different key", Home Assistant still has an old one. |
+| **It understands you, but says nothing** | The log says why. The speaker only fetches answers from Home Assistant itself, so its address under **Settings > System > Network** has to lead there, and not to a proxy on another device. If it starts with `https`, its certificate has to be one that browsers trust. The speaker also blocks ports 80 and 443 of other devices at home, which an address without a port leads to. Use Home Assistant's own port there, usually `:8123`. |
+| **Ready**, but no wake word | Home Assistant has none set up for this assistant. Once it has one, it takes up to a minute. |
+| **The ring flashes for a moment** | Something went wrong, or the microphones are off. The log has Home Assistant's code for it, such as `stt-no-text-recognized`: it didn't understand anything. |
+| **It keeps thinking for a minute** | Only with Wyoming: Home Assistant had nothing to say, and doesn't tell the speaker. Touch the top to go on at once. |
 
-Settings can be changed live under **Settings → Integrations** (no reboot required) or edited in `/lsync/encore/config.toml`:
+The settings are also in the [settings file](config-reference.md#voice).
 
-```toml
-[voice]
-enabled = false         # Off by default; never binds 6053/10700 when false
-protocol = "esphome"    # "esphome" (recommended) or "wyoming"
-esphome_port = 6053     # TCP listen port for ESPHome Native API
-# allowed_ip = "192.168.1.50"  # Optional for ESPHome; required for Wyoming
-led_style = "stock"     # "stock" or "classic" (legacy "cortana" accepted)
-local_vad = true        # Gate quiet audio locally with 500 ms pre-roll & 1.5 s hangover
+## For Developers
 
-[wyoming]
-server_port = 10700     # TCP listen port when protocol = "wyoming"
-```
+`voice/` has everything that exists only once: the microphones, the ring, the button, the voice in the
+mixer, and all limits. `voice/talk.rs` has the rules of a conversation, which know neither time nor
+network, so all of them are tested. A protocol only translates: `esphome/` and `wyoming/`
+implement `voice::Assistant`. Only one of them is open at a time.
 
----
+`voice/key.rs` has the key and `web/key.rs` hands it out. Both sides of the connection, and what Home
+Assistant expects from it, are described at the top of `esphome/mod.rs`.
 
-## Nuances & Known Limitations
-
-- **Local VAD Gate (`local_vad`):** Defaults to `true`, silencing LAN mic streaming while the room is quiet (with a 500 ms pre-roll ring buffer and 1.5 s hangover). Setting `local_vad = false` **streams microphone audio continuously over your LAN** whenever Home Assistant is connected and armed for wake-word detection.
-- **No voice barge-in during TTS:** Home Assistant pauses wake-word detection while TTS plays; tap any button on the Invoke (or click **Push to Talk**) to interrupt immediately.
-- **Hardware mic mute:** Pressing the physical mic-mute button silences capture samples directly in the ALSA capture thread before any consumer (ESPHome, Wyoming, wake word, or mic test) sees them.
-- **TTS queue cap & watchdogs:** Incoming audio queues are capped at 120 seconds (48 kHz stereo `i32`). Separate watchdogs reset stuck pipelines after 20 s (`Listening`) or 60 s (`Thinking`).
-- **Sendspin / Music Assistant coexistence:** Encore's ESPHome `media_player` omits `PLAY`/`PAUSE`/`NEXT`/`PREVIOUS`, keeping music transport routed to Sendspin / Music Assistant.
+`make test-voice` talks to a pretend speaker with the libraries that Home Assistant uses itself.

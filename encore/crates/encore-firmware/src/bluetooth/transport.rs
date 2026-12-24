@@ -5,16 +5,18 @@
 //! strips headers, decodes audio (SBC, aptX, or aptX HD), and pushes PCM
 //! into a MixerSlot.
 
+use crate::audio::feed::{Fed, Feed};
 use crate::audio::mixer::MixerSlot;
-use crate::audio::resample::{AdaptiveResampler, LatencyServo, ServoVerdict};
 use crate::bluetooth::aptx::{AptxDecoder, APTX_MAX_SAMPLES};
+use crate::bluetooth::phone;
 use crate::bluetooth::sbc::{SbcDecoder, SBC_MAX_SAMPLES};
 use crate::bluetooth::A2dpCodec;
 use anyhow::{Context, Result};
 use std::io::Read;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use tracing::{debug, info, warn};
 
 /// Sets the reader's `running` flag false on drop, so the AVDTP state machine
@@ -31,9 +33,6 @@ impl Drop for RunningGuard {
         self.0.store(false, Ordering::Release);
     }
 }
-
-/// Mixer/PCM output sample rate.
-const MIXER_RATE: u32 = 48000;
 
 /// Default latency-servo target when the config leaves it unset (ms).
 const DEFAULT_LATENCY_TARGET_MS: u16 = 100;
@@ -54,59 +53,36 @@ pub fn resolve_latency_target_ms(configured: u16) -> u32 {
     ) as u32
 }
 
-/// Resample a decoded chunk and push it into the mixer slot, steered by the
-/// latency servo: the servo watches the slot fill (the device's own measure of
-/// how far behind the live stream it is), trims the resample ratio to hold the
-/// fill at the target — clock drift between the source and our DAC never
-/// accumulates — and, when the stream has fallen catastrophically behind,
-/// drops whole chunks until we've caught back up.
-fn resample_servo_push(
-    resampler: &mut AdaptiveResampler,
-    servo: &mut LatencyServo,
-    slot: &MixerSlot,
-    pcm: &[i32],
-    scratch: &mut Vec<i32>,
-    codec_name: &str,
-) {
-    match servo.update(slot.available()) {
-        ServoVerdict::Skip => {
-            // Chunk deliberately dropped: catch-up at real-time rate.
-            if servo.skipped_chunks == 1 || servo.skipped_chunks.is_multiple_of(500) {
-                warn!(
-                    "BT A2DP {}: behind live stream (buffer {} ms), skipping to catch up (total skipped {})",
-                    codec_name,
-                    servo.latency_ms(),
-                    servo.skipped_chunks
-                );
-            }
+/// Passes a decoded piece on to the mixer, and says in the log what the stream is like.
+fn play(feed: &mut Feed, slot: &MixerSlot, rate: u32, pcm: &[i32], codec: A2dpCodec) {
+    phone::SOUND.note(pcm);
+    match feed.feed(slot, rate, pcm, Instant::now()) {
+        Fed::Held(Some(gaps)) if gaps == 1 || gaps > 0 && gaps.is_multiple_of(20) => {
+            info!("BT A2DP {codec}: nothing came for too long, so there was a gap ({gaps} so far)");
         }
-        ServoVerdict::Correct(ppm) => {
-            resampler.set_correction_ppm(ppm);
-            scratch.clear();
-            resampler.process(pcm, scratch);
-            let written = slot.push(scratch);
-            if written < scratch.len() {
-                debug!(
-                    "BT A2DP {}: ring full, dropped {} samples",
-                    codec_name,
-                    scratch.len() - written
-                );
-            }
+        Fed::Skipped if feed.skipped() == 1 || feed.skipped().is_multiple_of(500) => {
+            warn!(
+                "BT A2DP {codec}: behind live stream (buffer {} ms), skipping to catch up (total skipped {})",
+                feed.latency_ms(),
+                feed.skipped()
+            );
         }
+        _ => {}
     }
 }
 
-/// Fixed RTP header size (12 bytes).
+/// RTP header size (12 bytes).
 const RTP_HEADER_SIZE: usize = 12;
-/// A2DP media payload header (1 byte) — only present for SBC.
+/// A2DP media header (1 byte) — only present for SBC.
 const A2DP_MEDIA_HEADER_SIZE: usize = 1;
+/// Minimum SBC packet size.
+const MIN_SBC_PACKET_SIZE: usize = RTP_HEADER_SIZE + A2DP_MEDIA_HEADER_SIZE;
 
-/// Parse an RFC 3550 RTP v2 header, accounting for CSRC list (CC),
-/// header extension (X), and trailing padding (P).
+/// Parse an RTP + A2DP media header from an SBC packet.
 ///
-/// Returns `Some((payload_start, payload_end))` or `None` if malformed.
-fn parse_rtp_header(buf: &[u8]) -> Option<(usize, usize)> {
-    if buf.len() < RTP_HEADER_SIZE {
+/// Returns `(sbc_payload_offset, frame_count)` or None if the packet is too small.
+fn parse_rtp_sbc(buf: &[u8]) -> Option<(usize, u8)> {
+    if buf.len() < MIN_SBC_PACKET_SIZE {
         return None;
     }
 
@@ -115,115 +91,47 @@ fn parse_rtp_header(buf: &[u8]) -> Option<(usize, usize)> {
         return None;
     }
 
-    let cc = (buf[0] & 0x0F) as usize;
-    let has_ext = (buf[0] & 0x10) != 0;
-    let has_pad = (buf[0] & 0x20) != 0;
+    // A2DP media header: 1 byte after RTP header
+    // Low nibble: SBC frame count for unfragmented packets.
+    let frame_count = buf[RTP_HEADER_SIZE] & 0x0F;
+    let payload_offset = RTP_HEADER_SIZE + A2DP_MEDIA_HEADER_SIZE;
 
-    let mut offset = RTP_HEADER_SIZE + cc * 4;
-    if offset > buf.len() {
-        return None;
-    }
-
-    if has_ext {
-        if offset + 4 > buf.len() {
-            return None;
-        }
-        let ext_words = u16::from_be_bytes([buf[offset + 2], buf[offset + 3]]) as usize;
-        offset = offset.checked_add(4 + ext_words * 4)?;
-        if offset > buf.len() {
-            return None;
-        }
-    }
-
-    let mut end = buf.len();
-    if has_pad {
-        if end == offset {
-            return None;
-        }
-        let pad_len = buf[end - 1] as usize;
-        if pad_len == 0 || pad_len > end - offset {
-            return None;
-        }
-        end -= pad_len;
-    }
-
-    Some((offset, end))
+    Some((payload_offset, frame_count))
 }
 
-/// Parse an RTP + A2DP SBC media payload header (A2DP v1.3.2 §4.3.4).
+/// Parse an RTP header for aptX/aptX HD packets.
 ///
-/// Media payload header byte:
-///   bit 7: F (fragmented)
-///   bit 6: S (starting packet)
-///   bit 5: L (last packet)
-///   bit 4: RFA
-///   bits 3..0: number of SBC frames in this packet
-///
-/// Returns `Some((sbc_payload_start, sbc_payload_end, frame_count))` or `None`
-/// if malformed or fragmented.
-fn parse_rtp_sbc(buf: &[u8]) -> Option<(usize, usize, u8)> {
-    let (rtp_end, payload_end) = parse_rtp_header(buf)?;
-    if rtp_end + A2DP_MEDIA_HEADER_SIZE > payload_end {
-        return None;
-    }
-
-    let media_hdr = buf[rtp_end];
-    if media_hdr & 0x80 != 0 {
-        // Fragmented SBC frames are not reassembled here.
-        return None;
-    }
-    let frame_count = media_hdr & 0x0F;
-    Some((rtp_end + A2DP_MEDIA_HEADER_SIZE, payload_end, frame_count))
-}
-
-/// Parse an RTP header (if present) for aptX / aptX HD packets.
-///
-/// Per Qualcomm A2DP spec, aptX HD packets carry an RTP header, whereas many
-/// standard aptX sources (Android, BlueZ, Windows) send raw 4-byte aptX
-/// codewords directly over L2CAP without RTP.
-///
-/// Returns `Some((payload_start, payload_end))` or `None` if a known-RTP
-/// packet is malformed.
-fn parse_rtp_aptx(buf: &[u8], hd: bool, has_rtp: &mut Option<bool>) -> Option<(usize, usize)> {
+/// Returns the payload offset. Some A2DP implementations (notably Windows)
+/// send raw aptX codewords WITHOUT RTP headers — in that case, offset is 0.
+fn parse_rtp_aptx(buf: &[u8], has_rtp: &mut Option<bool>) -> usize {
+    // Once we've determined RTP presence, use cached result
     if let Some(rtp) = *has_rtp {
-        return if rtp {
-            parse_rtp_header(buf)
-        } else {
-            Some((0, buf.len()))
-        };
+        return if rtp { RTP_HEADER_SIZE } else { 0 };
     }
 
-    if hd {
-        // aptX HD uses RTP per spec; only treat as raw if packet 0 is not a
-        // valid RTP header and matches 6-byte aptX HD codeword alignment.
-        if let Some(bounds) = parse_rtp_header(buf) {
+    // Auto-detect: check if first byte looks like RTP v2
+    if buf.len() >= RTP_HEADER_SIZE {
+        let version = (buf[0] >> 6) & 0x03;
+        if version == 2 {
             *has_rtp = Some(true);
-            return Some(bounds);
-        }
-        *has_rtp = Some(false);
-        return Some((0, buf.len()));
-    }
-
-    // Standard aptX: require strict RTP v2 checks so raw aptX codewords whose
-    // first byte happens to have top bits 10 (25% chance!) are not stripped.
-    let looks_like_rtp = buf.len() >= RTP_HEADER_SIZE + 4
-        && buf[0] == 0x80
-        && (buf[1] & 0x7F) >= 96
-        && (buf.len() - RTP_HEADER_SIZE).is_multiple_of(4);
-    if looks_like_rtp {
-        if let Some(bounds) = parse_rtp_header(buf) {
-            *has_rtp = Some(true);
-            return Some(bounds);
+            return RTP_HEADER_SIZE;
         }
     }
 
+    // Not RTP — raw aptX codewords directly on L2CAP
     *has_rtp = Some(false);
-    Some((0, buf.len()))
+    0
+}
+
+/// The codec data after the header, or `None` if the packet ends before it.
+fn aptx_payload(packet: &[u8], payload_offset: usize) -> Option<&[u8]> {
+    packet.get(payload_offset..)
 }
 
 /// Handle to a running A2DP reader thread.
 #[derive(Clone)]
 pub struct ReaderHandle {
+    pub sample_rate: Arc<AtomicU32>,
     /// Set to `true` to ask the reader to stop. A blocking read only observes
     /// this once it returns, so in practice the reader exits when the media
     /// channel closes (CLOSE/disconnect → EOF) rather than mid-read.
@@ -242,8 +150,7 @@ impl ReaderHandle {
 
 /// Spawn a dedicated reader thread for the A2DP transport FD.
 ///
-/// Reads RTP packets, decodes audio frames, resamples from the negotiated
-/// `sample_rate` to `MIXER_RATE` (48 kHz), and pushes PCM into the MixerSlot.
+/// Reads RTP packets, decodes audio frames, pushes PCM into the MixerSlot.
 /// Returns a [`ReaderHandle`] — set `stop` to true to halt the thread; check
 /// `running` to see whether it is still alive.
 pub fn spawn_reader(
@@ -254,6 +161,8 @@ pub fn spawn_reader(
     sample_rate: u32,
     latency_target_ms: u32,
 ) -> Result<ReaderHandle> {
+    let sample_rate = Arc::new(AtomicU32::new(sample_rate));
+    let reader_rate = sample_rate.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let running = Arc::new(AtomicBool::new(true));
     let stop_clone = stop.clone();
@@ -264,25 +173,20 @@ pub fn spawn_reader(
         .spawn(move || {
             let _guard = RunningGuard(running_clone);
             info!(
-                "BT A2DP reader: started (codec={}, rate={}Hz, mtu={}, latency target {} ms)",
-                codec, sample_rate, read_mtu, latency_target_ms
+                "BT A2DP reader: started (codec={}, mtu={}, latency target {} ms)",
+                codec, read_mtu, latency_target_ms
             );
             match codec {
-                A2dpCodec::Sbc => reader_loop_sbc(
-                    fd,
-                    read_mtu,
-                    slot,
-                    stop_clone,
-                    sample_rate,
-                    latency_target_ms,
-                ),
+                A2dpCodec::Sbc => {
+                    reader_loop_sbc(fd, read_mtu, slot, stop_clone, latency_target_ms)
+                }
                 A2dpCodec::Aptx => reader_loop_aptx(
                     fd,
                     read_mtu,
                     slot,
                     stop_clone,
                     false,
-                    sample_rate,
+                    &reader_rate,
                     latency_target_ms,
                 ),
                 A2dpCodec::AptxHd => reader_loop_aptx(
@@ -291,33 +195,34 @@ pub fn spawn_reader(
                     slot,
                     stop_clone,
                     true,
-                    sample_rate,
+                    &reader_rate,
                     latency_target_ms,
                 ),
             }
         })
         .context("failed to spawn BT A2DP reader thread")?;
 
-    Ok(ReaderHandle { stop, running })
+    Ok(ReaderHandle {
+        stop,
+        running,
+        sample_rate,
+    })
 }
 
-/// SBC reader loop — original decode path with negotiated + per-frame rate tracking.
+/// SBC reader loop — original decode path.
 fn reader_loop_sbc(
     fd: OwnedFd,
     read_mtu: u16,
     slot: Arc<MixerSlot>,
     stop: Arc<AtomicBool>,
-    sample_rate: u32,
     latency_target_ms: u32,
 ) {
     let mut file = unsafe { std::fs::File::from_raw_fd(fd.into_raw_fd()) };
     let mut buf = vec![0u8; read_mtu as usize];
     let mut decoder = SbcDecoder::new();
     let mut pcm_buf = vec![0i16; SBC_MAX_SAMPLES * 2]; // stereo interleaved
-    let mut current_rate = sample_rate;
-    let mut resampler = AdaptiveResampler::new(current_rate, MIXER_RATE);
-    let mut servo = LatencyServo::new(latency_target_ms);
-    let mut resampled = Vec::with_capacity(SBC_MAX_SAMPLES * 4);
+    let mut feed = Feed::new(latency_target_ms);
+    let mut rate = 0;
     let mut total_packets: u64 = 0;
 
     slot.set_active(true);
@@ -340,52 +245,35 @@ fn reader_loop_sbc(
 
         let packet = &buf[..n];
 
-        let (payload_start, payload_end, frame_count) = match parse_rtp_sbc(packet) {
+        let (payload_offset, frame_count) = match parse_rtp_sbc(packet) {
             Some(v) => v,
             None => continue,
         };
 
         total_packets += 1;
-        let mut pos = payload_start;
-        // If a quirky source leaves frame_count == 0, still drain frames until payload_end.
-        let max_frames = if frame_count == 0 {
-            16
-        } else {
-            frame_count as usize
-        };
+        let mut pos = payload_offset;
 
-        for _ in 0..max_frames {
-            if pos >= payload_end {
+        for _ in 0..frame_count {
+            if pos >= n {
                 break;
             }
 
-            match decoder.decode(&packet[pos..payload_end], &mut pcm_buf) {
-                Ok(decoded) => {
-                    if decoded.consumed == 0 {
-                        break;
-                    }
-                    pos += decoded.consumed;
-                    if decoded.sample_rate != current_rate {
-                        info!(
-                            "BT A2DP SBC: frame rate {}Hz differs from {}Hz, retargeting resampler",
-                            decoded.sample_rate, current_rate
-                        );
-                        current_rate = decoded.sample_rate;
-                        resampler = AdaptiveResampler::new(current_rate, MIXER_RATE);
+            match decoder.decode(&packet[pos..], &mut pcm_buf) {
+                // The rate in the frame is the one that counts: the decoder needs it, too, so the
+                // sound couldn't even be decoded with a wrong one. What was agreed on may already
+                // be about the frames to come.
+                Ok((consumed, samples, frame_rate)) => {
+                    pos += consumed;
+                    if frame_rate != rate {
+                        rate = frame_rate;
+                        info!("BT A2DP SBC: {rate} Hz");
                     }
                     // Upscale i16 → i32 (shift left 16 bits for 32-bit pipeline)
-                    let s32: Vec<i32> = pcm_buf[..decoded.samples]
+                    let s32: Vec<i32> = pcm_buf[..samples]
                         .iter()
                         .map(|&s| (s as i32) << 16)
                         .collect();
-                    resample_servo_push(
-                        &mut resampler,
-                        &mut servo,
-                        &slot,
-                        &s32,
-                        &mut resampled,
-                        "SBC",
-                    );
+                    play(&mut feed, &slot, rate, &s32, A2dpCodec::Sbc);
                 }
                 Err(e) => {
                     debug!("BT A2DP SBC: decode error: {}", e);
@@ -397,12 +285,12 @@ fn reader_loop_sbc(
         // Log stream health periodically (every 5000 packets ≈ every ~100 seconds)
         if total_packets.is_multiple_of(5000) {
             info!(
-                "BT A2DP SBC: packets={} rate={}Hz latency={}ms (target {}) skipped={} slot_avail={}",
+                "BT A2DP SBC: packets={} latency={}ms (target {}) skipped={} gaps={} slot_avail={}",
                 total_packets,
-                current_rate,
-                servo.latency_ms(),
+                feed.latency_ms(),
                 latency_target_ms,
-                servo.skipped_chunks,
+                feed.skipped(),
+                feed.gaps(),
                 slot.available()
             );
         }
@@ -420,7 +308,7 @@ fn reader_loop_aptx(
     slot: Arc<MixerSlot>,
     stop: Arc<AtomicBool>,
     hd: bool,
-    sample_rate: u32,
+    sample_rate: &AtomicU32,
     latency_target_ms: u32,
 ) {
     let mut file = unsafe { std::fs::File::from_raw_fd(fd.into_raw_fd()) };
@@ -434,15 +322,18 @@ fn reader_loop_aptx(
         }
     };
 
-    let codec_name = if hd { "aptX HD" } else { "aptX" };
+    let codec = if hd {
+        A2dpCodec::AptxHd
+    } else {
+        A2dpCodec::Aptx
+    };
+    let codec_name = codec.to_string();
     let mut pcm_buf = vec![0i32; APTX_MAX_SAMPLES];
     let mut total_packets: u64 = 0;
     let mut total_samples: u64 = 0;
     let mut zero_sample_packets: u64 = 0;
     let mut has_rtp: Option<bool> = None;
-    let mut resampler = AdaptiveResampler::new(sample_rate, MIXER_RATE);
-    let mut servo = LatencyServo::new(latency_target_ms);
-    let mut resampled = Vec::with_capacity(APTX_MAX_SAMPLES * 2);
+    let mut feed = Feed::new(latency_target_ms);
     let mut last_pkt_at: Option<std::time::Instant> = None;
 
     slot.set_active(true);
@@ -488,23 +379,23 @@ fn reader_loop_aptx(
             );
         }
 
-        let (payload_start, payload_end) = match parse_rtp_aptx(packet, hd, &mut has_rtp) {
-            Some(v) => v,
-            None => continue,
-        };
+        let payload_offset = parse_rtp_aptx(packet, &mut has_rtp);
 
         if total_packets == 0 {
             debug!(
-                "BT A2DP {}: RTP {}detected, payload={}..{} (rate={}Hz)",
+                "BT A2DP {}: RTP {}detected, offset={}",
                 codec_name,
                 if has_rtp == Some(true) { "" } else { "NOT " },
-                payload_start,
-                payload_end,
-                sample_rate
+                payload_offset
             );
         }
 
-        let payload = &packet[payload_start..payload_end];
+        // aptX itself doesn't say its rate, so this is the one that was agreed on last.
+        let rate = sample_rate.load(Ordering::Relaxed);
+        let Some(payload) = aptx_payload(packet, payload_offset) else {
+            debug!("BT A2DP {}: skipped a {}-byte packet", codec_name, n);
+            continue;
+        };
 
         total_packets += 1;
         match decoder.decode(payload, &mut pcm_buf) {
@@ -517,14 +408,7 @@ fn reader_loop_aptx(
                         );
                     }
                     total_samples += samples as u64;
-                    resample_servo_push(
-                        &mut resampler,
-                        &mut servo,
-                        &slot,
-                        &pcm_buf[..samples],
-                        &mut resampled,
-                        codec_name,
-                    );
+                    play(&mut feed, &slot, rate, &pcm_buf[..samples], codec);
                 } else {
                     zero_sample_packets += 1;
                     if zero_sample_packets <= 3 {
@@ -537,15 +421,15 @@ fn reader_loop_aptx(
                 // Log decode stats periodically (every 5000 packets ≈ every ~100 seconds)
                 if total_packets.is_multiple_of(5000) {
                     info!(
-                        "BT A2DP {}: packets={} rate={}Hz samples={} zero_decode={} latency={}ms (target {}) skipped={} slot_avail={}",
+                        "BT A2DP {}: packets={} samples={} zero_decode={} latency={}ms (target {}) skipped={} gaps={} slot_avail={}",
                         codec_name,
                         total_packets,
-                        sample_rate,
                         total_samples,
                         zero_sample_packets,
-                        servo.latency_ms(),
+                        feed.latency_ms(),
                         latency_target_ms,
-                        servo.skipped_chunks,
+                        feed.skipped(),
+                        feed.gaps(),
                         slot.available()
                     );
                 }
@@ -594,7 +478,7 @@ mod tests {
     const RTP_V2_BYTE0: u8 = 0x80; // 0b1000_0000 -> (>>6 & 0x03) == 2
 
     /// Build a minimal SBC packet: 12-byte RTP header + 1-byte A2DP media header.
-    /// `media_header` carries the frame-count nibble in bits 3..0 (A2DP v1.3.2 §4.3.4).
+    /// `media_header` carries the frame-count nibble in bits 3..0.
     fn sbc_packet(version_byte0: u8, media_header: u8) -> Vec<u8> {
         let mut p = vec![0u8; RTP_HEADER_SIZE + A2DP_MEDIA_HEADER_SIZE];
         p[0] = version_byte0;
@@ -603,109 +487,132 @@ mod tests {
     }
 
     #[test]
-    fn parse_rtp_sbc_reads_low_nibble_frame_count() {
-        // Normal unfragmented packet: F=0, S=0, L=0, RFA=0, frames=5 -> 0x05.
+    fn parse_rtp_sbc_wellformed_returns_offset_and_frame_count() {
+        // Media header 0x05 encodes five SBC frames.
         let pkt = sbc_packet(RTP_V2_BYTE0, 0x05);
-        assert_eq!(parse_rtp_sbc(&pkt), Some((13, 13, 5)));
+        let parsed = parse_rtp_sbc(&pkt);
+        assert_eq!(parsed, Some((RTP_HEADER_SIZE + A2DP_MEDIA_HEADER_SIZE, 5)));
+        // Payload offset is exactly 13 (12 RTP + 1 media header).
+        assert_eq!(parsed.unwrap().0, 13);
+    }
 
-        // Low nibble 0x0F -> 15 frames.
-        let pkt15 = sbc_packet(RTP_V2_BYTE0, 0x0F);
-        assert_eq!(parse_rtp_sbc(&pkt15), Some((13, 13, 15)));
+    #[test]
+    fn parse_rtp_sbc_frame_count_uses_low_nibble() {
+        // 0x0F encodes the maximum frame count of 15.
+        let pkt = sbc_packet(RTP_V2_BYTE0, 0x0F);
+        assert_eq!(parse_rtp_sbc(&pkt), Some((13, 15)));
 
-        // 0x00 -> 0 frames.
+        // 0x00 -> zero frames.
         let pkt0 = sbc_packet(RTP_V2_BYTE0, 0x00);
-        assert_eq!(parse_rtp_sbc(&pkt0), Some((13, 13, 0)));
+        assert_eq!(parse_rtp_sbc(&pkt0), Some((13, 0)));
+
+        // Upper bits do not contribute to the extracted count.
+        let pkt = sbc_packet(RTP_V2_BYTE0, 0x83);
+        assert_eq!(parse_rtp_sbc(&pkt), Some((13, 3)));
     }
 
     #[test]
-    fn parse_rtp_sbc_rejects_fragmented_packets() {
-        // Bit 7 (F=1) set -> fragmented SBC packet must be rejected.
-        let frag = sbc_packet(RTP_V2_BYTE0, 0xC1);
-        assert_eq!(parse_rtp_sbc(&frag), None);
-    }
-
-    #[test]
-    fn parse_rtp_header_handles_csrc_extension_and_padding() {
-        // V=2, P=1, X=1, CC=1 -> byte0 = 0xB1.
-        // 12 fixed + 4 CSRC + 4 ext hdr + 4 ext body (1 word) = 24 bytes header.
-        // 4 bytes payload + 2 bytes padding (last byte = 2) -> total 30 bytes.
-        let mut pkt = vec![0u8; 30];
-        pkt[0] = 0x80 | 0x20 | 0x10 | 0x01;
-        // Extension header at offset 16: profile=0xBEEF, length=1 word (4 bytes)
-        pkt[18] = 0x00;
-        pkt[19] = 0x01;
-        // Padding length in final byte = 2
-        pkt[29] = 2;
-        assert_eq!(parse_rtp_header(&pkt), Some((24, 28)));
-    }
-
-    #[test]
-    fn parse_rtp_sbc_too_short_or_wrong_version_returns_none() {
-        let short = vec![RTP_V2_BYTE0; RTP_HEADER_SIZE];
+    fn parse_rtp_sbc_too_short_returns_none() {
+        // One byte short of the 13-byte minimum: must be None, never panic.
+        let short = vec![RTP_V2_BYTE0; MIN_SBC_PACKET_SIZE - 1];
         assert_eq!(parse_rtp_sbc(&short), None);
+
+        // Empty buffer also yields None (and no index panic).
         assert_eq!(parse_rtp_sbc(&[]), None);
-        assert_eq!(parse_rtp_sbc(&sbc_packet(0x00, 0x02)), None);
-        assert_eq!(parse_rtp_sbc(&sbc_packet(0x40, 0x02)), None);
-        assert_eq!(parse_rtp_sbc(&sbc_packet(0xC0, 0x02)), None);
     }
 
     #[test]
-    fn parse_rtp_aptx_hd_strips_rtp_header() {
-        let mut has_rtp: Option<bool> = None;
-        let mut pkt = vec![0u8; RTP_HEADER_SIZE + 12]; // 12 RTP + 2 aptX HD codewords
-        pkt[0] = RTP_V2_BYTE0;
-        pkt[1] = 96; // dynamic RTP payload type
+    fn parse_rtp_sbc_exact_minimum_length_is_accepted() {
+        let pkt = sbc_packet(RTP_V2_BYTE0, 0x01);
+        assert_eq!(pkt.len(), MIN_SBC_PACKET_SIZE);
+        assert_eq!(parse_rtp_sbc(&pkt), Some((13, 1)));
+    }
 
-        assert_eq!(
-            parse_rtp_aptx(&pkt, true, &mut has_rtp),
-            Some((RTP_HEADER_SIZE, pkt.len()))
-        );
+    #[test]
+    fn parse_rtp_sbc_wrong_version_is_rejected() {
+        // Version 0 (byte0 = 0x00): rejected even though length is sufficient.
+        let v0 = sbc_packet(0x00, 0x20);
+        assert_eq!(parse_rtp_sbc(&v0), None);
+
+        // Version 1 (top two bits = 01 -> 0x40): rejected.
+        let v1 = sbc_packet(0x40, 0x20);
+        assert_eq!(parse_rtp_sbc(&v1), None);
+
+        // Version 3 (top two bits = 11 -> 0xC0): rejected.
+        let v3 = sbc_packet(0xC0, 0x20);
+        assert_eq!(parse_rtp_sbc(&v3), None);
+    }
+
+    #[test]
+    fn parse_rtp_aptx_detects_rtp_v2_and_caches() {
+        let mut has_rtp: Option<bool> = None;
+        let mut pkt = vec![0u8; RTP_HEADER_SIZE + 4];
+        pkt[0] = RTP_V2_BYTE0;
+
+        let offset = parse_rtp_aptx(&pkt, &mut has_rtp);
+        assert_eq!(offset, RTP_HEADER_SIZE);
+        assert_eq!(has_rtp, Some(true));
+
+        // Cached path: even a buffer that doesn't look like RTP returns the cached offset.
+        let raw = vec![0x00u8; 2];
+        assert_eq!(parse_rtp_aptx(&raw, &mut has_rtp), RTP_HEADER_SIZE);
         assert_eq!(has_rtp, Some(true));
     }
 
     #[test]
-    fn parse_rtp_aptx_standard_does_not_misidentify_raw_codewords() {
+    fn aptx_packet_shorter_than_its_header_is_skipped() {
         let mut has_rtp: Option<bool> = None;
-        // Raw aptX codeword whose first byte happens to be 0x80 (top bits = 10)
-        // but byte 1 is 0x12 (not a dynamic RTP PT >= 96).
-        let mut raw = vec![0u8; 24];
-        raw[0] = 0x80;
-        raw[1] = 0x12;
+        let mut pkt = vec![0u8; RTP_HEADER_SIZE + 4];
+        pkt[0] = RTP_V2_BYTE0;
+        let offset = parse_rtp_aptx(&pkt, &mut has_rtp);
+        assert_eq!(aptx_payload(&pkt, offset), Some(&[0u8; 4][..]));
 
-        assert_eq!(parse_rtp_aptx(&raw, false, &mut has_rtp), Some((0, 24)));
+        for len in 0..RTP_HEADER_SIZE {
+            let short = &pkt[..len];
+            let offset = parse_rtp_aptx(short, &mut has_rtp);
+            assert_eq!(aptx_payload(short, offset), None, "{len} bytes");
+        }
+    }
+
+    #[test]
+    fn parse_rtp_aptx_no_rtp_when_not_v2() {
+        let mut has_rtp: Option<bool> = None;
+        // Long enough to inspect, but version bits are not 2 (byte0 = 0x00 -> v0).
+        let pkt = vec![0x00u8; RTP_HEADER_SIZE + 4];
+
+        let offset = parse_rtp_aptx(&pkt, &mut has_rtp);
+        assert_eq!(offset, 0);
+        assert_eq!(has_rtp, Some(false));
+
+        // Cached as raw: a later RTP-looking packet still returns offset 0.
+        let mut rtp_like = vec![0u8; RTP_HEADER_SIZE];
+        rtp_like[0] = RTP_V2_BYTE0;
+        assert_eq!(parse_rtp_aptx(&rtp_like, &mut has_rtp), 0);
         assert_eq!(has_rtp, Some(false));
     }
 
     #[test]
-    fn parse_rtp_aptx_standard_detects_strict_rtp() {
+    fn parse_rtp_aptx_short_buffer_treated_as_raw() {
         let mut has_rtp: Option<bool> = None;
-        let mut pkt = vec![0u8; RTP_HEADER_SIZE + 16]; // 4-byte aligned payload
-        pkt[0] = RTP_V2_BYTE0;
-        pkt[1] = 96; // dynamic payload type
-
-        assert_eq!(
-            parse_rtp_aptx(&pkt, false, &mut has_rtp),
-            Some((RTP_HEADER_SIZE, pkt.len()))
-        );
-        assert_eq!(has_rtp, Some(true));
+        // Shorter than the RTP header: can't be RTP, so treated as raw codewords.
+        let short = vec![RTP_V2_BYTE0; RTP_HEADER_SIZE - 1];
+        let offset = parse_rtp_aptx(&short, &mut has_rtp);
+        assert_eq!(offset, 0);
+        assert_eq!(has_rtp, Some(false));
     }
 
     #[test]
-    fn parse_rtp_aptx_cached_modes() {
-        let mut has_rtp_true = Some(true);
-        let mut pkt = vec![0u8; RTP_HEADER_SIZE + 8];
-        pkt[0] = RTP_V2_BYTE0;
-        assert_eq!(
-            parse_rtp_aptx(&pkt, false, &mut has_rtp_true),
-            Some((RTP_HEADER_SIZE, pkt.len()))
-        );
-        // Truncated packet under cached RTP returns None rather than panicking.
-        assert_eq!(parse_rtp_aptx(&[], false, &mut has_rtp_true), None);
+    fn parse_rtp_aptx_cached_true_returns_header_size() {
+        // Pre-seeded cache short-circuits before any buffer inspection.
+        let mut has_rtp: Option<bool> = Some(true);
+        assert_eq!(parse_rtp_aptx(&[], &mut has_rtp), RTP_HEADER_SIZE);
+    }
 
-        let mut has_rtp_false = Some(false);
-        assert_eq!(
-            parse_rtp_aptx(&pkt, false, &mut has_rtp_false),
-            Some((0, pkt.len()))
-        );
+    #[test]
+    fn parse_rtp_aptx_cached_false_returns_zero() {
+        let mut has_rtp: Option<bool> = Some(false);
+        let mut pkt = vec![0u8; RTP_HEADER_SIZE];
+        pkt[0] = RTP_V2_BYTE0;
+        assert_eq!(parse_rtp_aptx(&pkt, &mut has_rtp), 0);
     }
 }

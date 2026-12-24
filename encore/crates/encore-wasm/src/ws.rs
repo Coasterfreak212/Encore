@@ -4,8 +4,11 @@
 //! ServerMsg, sends ClientMsg. Reconnects with exponential backoff
 //! on disconnect/error (1s → 2s → 4s → ... → 30s cap).
 
+use crate::link::socket::AppSocket;
+use crate::silence::{self, Silence};
+use encore_common::app_link::{LinkError, SocketEvent};
 use encore_common::protocol::{BtEvent, ClientMsg, ServerMsg};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{MessageEvent, WebSocket};
@@ -13,38 +16,141 @@ use web_sys::{MessageEvent, WebSocket};
 const RECONNECT_BASE_MS: i32 = 1_000;
 const RECONNECT_MAX_MS: i32 = 30_000;
 
+/// An open connection, by one of the two ways there are.
+enum Socket {
+    Browser(WebSocket),
+    App(AppSocket),
+}
+
+impl Socket {
+    fn close(self) {
+        match self {
+            Socket::Browser(ws) => {
+                ws.set_onopen(None);
+                ws.set_onmessage(None);
+                ws.set_onclose(None);
+                ws.set_onerror(None);
+                ws.close().ok();
+            }
+            Socket::App(socket) => socket.close(),
+        }
+    }
+}
+
 thread_local! {
-    static WS: RefCell<Option<WebSocket>> = const { RefCell::new(None) };
-    static STOPPED: RefCell<bool> = const { RefCell::new(false) };
+    static WS: RefCell<Option<Socket>> = const { RefCell::new(None) };
+    /// Counts calls to `connect` and `disconnect`. Whatever still belongs to an earlier one
+    /// has nothing to say any more.
+    static ROUND: Cell<u32> = const { Cell::new(0) };
+    /// Watches the connection of a browser. The app does that itself.
+    static SILENCE: RefCell<Option<Silence>> = const { RefCell::new(None) };
+    /// Counts the watches, so that an old one can tell that it is over.
+    static WATCH: Cell<u32> = const { Cell::new(0) };
+    /// The connection has worked since `connect` was called.
+    static HAS_WORKED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Connect to the firmware WebSocket.
 pub fn connect() {
-    STOPPED.with(|s| *s.borrow_mut() = false);
-    do_connect(RECONNECT_BASE_MS);
+    start(false);
+}
+
+/// Connect to a speaker the owner has just picked, so it may be one the app doesn't know.
+pub fn connect_to_chosen() {
+    start(true);
+}
+
+fn start(chosen: bool) {
+    disconnect();
+    HAS_WORKED.set(false);
+    crate::state::with_mut(|s| s.link_error = None);
+    do_connect(ROUND.get(), RECONNECT_BASE_MS, chosen);
 }
 
 /// Disconnect and stop auto-reconnect.
 pub fn disconnect() {
-    STOPPED.with(|s| *s.borrow_mut() = true);
-    WS.with(|w| {
-        if let Some(ws) = w.borrow_mut().take() {
-            ws.set_onclose(None);
-            ws.set_onerror(None);
-            ws.close().ok();
-        }
-    });
+    ROUND.set(ROUND.get() + 1);
+    if let Some(socket) = WS.take() {
+        socket.close();
+    }
 }
 
-fn do_connect(backoff_ms: i32) {
-    let window = crate::dom::window();
+/// Waits until the connection works, or can't without the owner's help.
+pub async fn connected_within(timeout_ms: i32) -> Result<(), LinkError> {
+    let mut elapsed = 0;
+    loop {
+        if crate::state::with(|s| s.connected) {
+            return Ok(());
+        }
+        if let Some(error) = crate::state::with_mut(|s| s.link_error.take()) {
+            return Err(error);
+        }
+        if elapsed >= timeout_ms {
+            return Err(LinkError::Unreachable {
+                detail: "no connection in time".into(),
+            });
+        }
+        crate::dom::sleep(100).await;
+        elapsed += 100;
+    }
+}
 
-    // In standalone mode, connect to the configured speaker host.
-    // Otherwise, derive from page origin (device-served mode).
-    let (host, protocol) = match crate::state::with(|s| s.speaker_host.clone()) {
-        Some(h) => (h, "ws"),
+fn do_connect(round: u32, backoff_ms: i32, chosen: bool) {
+    let speaker = crate::state::with(|s| s.speaker_host.clone());
+    match speaker {
+        Some(host) if crate::dom::has_tauri() => {
+            wasm_bindgen_futures::spawn_local(connect_through_app(round, host, backoff_ms, chosen));
+        }
+        speaker => connect_from_browser(round, speaker, backoff_ms),
+    }
+}
+
+/// The webview doesn't trust the speaker's certificate, so the app connects in its place.
+async fn connect_through_app(round: u32, host: String, backoff_ms: i32, chosen: bool) {
+    let on_event = move |event| {
+        if round != ROUND.get() {
+            return;
+        }
+        match event {
+            SocketEvent::Message(text) => receive(&text),
+            SocketEvent::Closed => closed(round),
+        }
+    };
+    let socket = AppSocket::open(&host, chosen, on_event).await;
+    if round != ROUND.get() {
+        if let Ok(socket) = socket {
+            socket.close();
+        }
+        return;
+    }
+    match socket {
+        Ok(socket) => {
+            WS.set(Some(Socket::App(socket)));
+            opened();
+        }
+        Err(e) if e.needs_owner() => {
+            web_sys::console::error_1(&format!("WS: {e}").into());
+            if HAS_WORKED.get() {
+                crate::pages::connect::leave_speaker(host, e);
+            } else {
+                crate::state::with_mut(|s| s.link_error = Some(e));
+            }
+        }
+        Err(e) => {
+            web_sys::console::error_1(&format!("WS: connect failed: {e:?}").into());
+            crate::app::set_connection_status(false);
+            schedule_reconnect(round, backoff_ms, chosen);
+        }
+    }
+}
+
+fn connect_from_browser(round: u32, speaker: Option<String>, backoff_ms: i32) {
+    // The speaker answers the home network over HTTPS only. The page's own address decides
+    // when the speaker served it, because its own Wi-Fi and USB may do without.
+    let (host, protocol) = match speaker {
+        Some(host) => (host, "wss"),
         None => {
-            let location = window.location();
+            let location = crate::dom::window().location();
             let h = location.host().unwrap_or_else(|_| "localhost".into());
             let p = if location.protocol().unwrap_or_default() == "https:" {
                 "wss"
@@ -61,48 +167,36 @@ fn do_connect(backoff_ms: i32) {
         Err(e) => {
             web_sys::console::error_1(&format!("WS: connect failed: {:?}", e).into());
             crate::app::set_connection_status(false);
-            schedule_reconnect(backoff_ms);
+            schedule_reconnect(round, backoff_ms, false);
             return;
         }
     };
 
-    // onopen
-    let onopen = Closure::wrap(Box::new(|_: JsValue| {
-        web_sys::console::log_1(&"WS: connected".into());
-        crate::app::set_connection_status(true);
-        // Request current config + network + audio + Sendspin state on connect, so pages
-        // populate even when the dashboard opens after the subsystems booted.
-        send_msg(&ClientMsg::RequestConfig);
-        send_msg(&ClientMsg::RequestNetworkState);
-        send_msg(&ClientMsg::RequestAudioState);
-        send_msg(&ClientMsg::SendspinControl(
-            encore_common::protocol::SendspinAction::RequestStatus,
-        ));
+    let onopen = Closure::wrap(Box::new(move |_: JsValue| {
+        opened();
+        SILENCE.set(Some(Silence::new(js_sys::Date::now())));
+        WATCH.set(WATCH.get() + 1);
+        watch(round, WATCH.get());
     }) as Box<dyn FnMut(JsValue)>);
     ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
     onopen.forget();
 
     // onmessage — JSON text
     let onmessage = Closure::wrap(Box::new(|e: MessageEvent| {
-        if let Some(text) = e.data().as_string() {
-            match serde_json::from_str::<ServerMsg>(&text) {
-                Ok(msg) => dispatch(msg),
-                Err(err) => {
-                    web_sys::console::warn_1(&format!("WS: JSON parse error: {}", err).into());
-                }
+        SILENCE.with_borrow_mut(|silence| {
+            if let Some(silence) = silence {
+                silence.heard();
             }
+        });
+        if let Some(text) = e.data().as_string() {
+            receive(&text);
         }
     }) as Box<dyn FnMut(MessageEvent)>);
     ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
     onmessage.forget();
 
-    // onclose
-    let onclose = Closure::wrap(Box::new(move |_: JsValue| {
-        web_sys::console::log_1(&"WS: disconnected".into());
-        crate::app::set_connection_status(false);
-        WS.with(|w| w.borrow_mut().take());
-        schedule_reconnect(RECONNECT_BASE_MS);
-    }) as Box<dyn FnMut(JsValue)>);
+    let onclose =
+        Closure::wrap(Box::new(move |_: JsValue| closed(round)) as Box<dyn FnMut(JsValue)>);
     ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
     onclose.forget();
 
@@ -114,11 +208,67 @@ fn do_connect(backoff_ms: i32) {
     onerror.forget();
 
     // Store handle
-    WS.with(|w| *w.borrow_mut() = Some(ws));
+    WS.set(Some(Socket::Browser(ws)));
 }
 
-fn schedule_reconnect(delay_ms: i32) {
-    if STOPPED.with(|s| *s.borrow()) {
+/// Gives up a connection that has gone silent, and takes the usual way to a new one.
+fn watch(round: u32, number: u32) {
+    crate::dom::set_timeout(
+        move || {
+            if round != ROUND.get() || number != WATCH.get() {
+                return;
+            }
+            let is_dead = SILENCE.with_borrow_mut(|silence| {
+                silence
+                    .as_mut()
+                    .is_some_and(|silence| silence.is_dead(js_sys::Date::now()))
+            });
+            if !is_dead {
+                watch(round, number);
+                return;
+            }
+            web_sys::console::log_1(&"WS: the speaker has gone silent".into());
+            // Closing it properly would wait for an answer that never comes.
+            if let Some(socket) = WS.take() {
+                socket.close();
+            }
+            closed(round);
+        },
+        silence::EVERY,
+    );
+}
+
+fn opened() {
+    web_sys::console::log_1(&"WS: connected".into());
+    HAS_WORKED.set(true);
+    crate::app::set_connection_status(true);
+    // Request current config + network + audio state on connect, so pages
+    // populate even when the dashboard opens after the subsystems booted.
+    send_msg(&ClientMsg::RequestConfig);
+    send_msg(&ClientMsg::RequestNetworkState);
+    send_msg(&ClientMsg::RequestAudioState);
+    crate::ssh::refresh_warning();
+}
+
+fn receive(text: &str) {
+    match serde_json::from_str::<ServerMsg>(text) {
+        Ok(msg) => dispatch(msg),
+        Err(err) => {
+            web_sys::console::warn_1(&format!("WS: JSON parse error: {}", err).into());
+        }
+    }
+}
+
+fn closed(round: u32) {
+    web_sys::console::log_1(&"WS: disconnected".into());
+    crate::app::set_connection_status(false);
+    WATCH.set(WATCH.get() + 1);
+    WS.take();
+    schedule_reconnect(round, RECONNECT_BASE_MS, false);
+}
+
+fn schedule_reconnect(round: u32, delay_ms: i32, chosen: bool) {
+    if round != ROUND.get() {
         return;
     }
     let next_delay = (delay_ms * 2).min(RECONNECT_MAX_MS);
@@ -126,8 +276,8 @@ fn schedule_reconnect(delay_ms: i32) {
 
     crate::dom::set_timeout(
         move || {
-            if !STOPPED.with(|s| *s.borrow()) {
-                do_connect(next_delay);
+            if round == ROUND.get() {
+                do_connect(round, next_delay, chosen);
             }
         },
         delay_ms,
@@ -136,19 +286,19 @@ fn schedule_reconnect(delay_ms: i32) {
 
 /// Send a ClientMsg as JSON over the WebSocket.
 pub fn send_msg(msg: &ClientMsg) {
-    WS.with(|w| {
-        if let Some(ws) = w.borrow().as_ref() {
-            if ws.ready_state() == WebSocket::OPEN {
-                match serde_json::to_string(msg) {
-                    Ok(json) => {
-                        ws.send_with_str(&json).ok();
-                    }
-                    Err(e) => {
-                        web_sys::console::error_1(&format!("WS: serialize error: {}", e).into());
-                    }
-                }
-            }
+    let json = match serde_json::to_string(msg) {
+        Ok(json) => json,
+        Err(e) => {
+            web_sys::console::error_1(&format!("WS: serialize error: {}", e).into());
+            return;
         }
+    };
+    WS.with_borrow(|socket| match socket {
+        Some(Socket::Browser(ws)) if ws.ready_state() == WebSocket::OPEN => {
+            ws.send_with_str(&json).ok();
+        }
+        Some(Socket::App(socket)) => socket.send(json),
+        _ => {}
     });
 }
 
@@ -158,11 +308,8 @@ fn dispatch(msg: ServerMsg) {
     let msg_tag = match &msg {
         ServerMsg::SystemStatus(_) => "SystemStatus",
         ServerMsg::SubsystemStatus(_) => "SubsystemStatus",
-        ServerMsg::TrackChanged(_) => "TrackChanged",
         ServerMsg::BluetoothEvent(_) => "BluetoothEvent",
         ServerMsg::BluetoothStatus(_) => "BluetoothStatus",
-        ServerMsg::BluetoothTrack(_) => "BluetoothTrack",
-        ServerMsg::BluetoothPlayStatus(_) => "BluetoothPlayStatus",
         ServerMsg::VolumeChanged { .. } => "VolumeChanged",
         ServerMsg::NetworkChanged(_) => "NetworkChanged",
         ServerMsg::LedStateChanged(_) => "LedStateChanged",
@@ -170,8 +317,9 @@ fn dispatch(msg: ServerMsg) {
         ServerMsg::ConfigLoaded(_) => "ConfigLoaded",
         ServerMsg::LogEntries(_) => "LogEntries",
         ServerMsg::AudioLevels { .. } => "AudioLevels",
-        ServerMsg::SpotifyStatus(_) => "SpotifyStatus",
-        ServerMsg::SendspinStatus(_) => "SendspinStatus",
+        ServerMsg::Services(_) => "Services",
+        ServerMsg::Playing { .. } => "Playing",
+        ServerMsg::InFront(_) => "InFront",
         ServerMsg::EqState(_) => "EqState",
         ServerMsg::DrcState(_) => "DrcState",
         ServerMsg::DspInfo(_) => "DspInfo",
@@ -187,10 +335,10 @@ fn dispatch(msg: ServerMsg) {
         ServerMsg::BootMode { .. } => "BootMode",
         ServerMsg::AudioPowerState { .. } => "AudioPowerState",
         ServerMsg::MicLevels { .. } => "MicLevels",
-        ServerMsg::VoiceStatus(_) => "VoiceStatus",
     };
     match msg {
         ServerMsg::SystemStatus(snap) => {
+            crate::panels::update::on_uptime(snap.uptime_secs);
             crate::state::with_mut(|s| {
                 // Compute CPU% from delta for sparkline (accurate, not since-boot)
                 let cpu_pct = if s.prev_cores.len() == snap.cores.len() && !snap.cores.is_empty() {
@@ -253,13 +401,11 @@ fn dispatch(msg: ServerMsg) {
             });
         }
         ServerMsg::SubsystemStatus(snap) => {
+            let name = snap.name.clone();
             crate::state::with_mut(|s| {
-                s.subsystems.insert(snap.name.clone(), snap);
+                s.subsystems.insert(name.clone(), snap);
             });
-            crate::panels::health::refresh_health();
-        }
-        ServerMsg::TrackChanged(track) => {
-            crate::state::with_mut(|s| s.track = Some(track));
+            crate::panels::health::refresh_health(&name);
         }
         ServerMsg::BluetoothEvent(event) => {
             crate::state::with_mut(|s| {
@@ -282,25 +428,9 @@ fn dispatch(msg: ServerMsg) {
         ServerMsg::BluetoothStatus(status) => {
             crate::state::with_mut(|s| s.bt_status = Some(status));
         }
-        ServerMsg::BluetoothTrack(track) => {
-            // An all-empty track means "cleared" (disconnect / nothing playing).
+        ServerMsg::VolumeChanged { level } => {
             crate::state::with_mut(|s| {
-                s.bt_track = if track.is_empty() { None } else { Some(track) };
-            });
-        }
-        ServerMsg::BluetoothPlayStatus(ps) => {
-            // All-zero means cleared (disconnect).
-            crate::state::with_mut(|s| {
-                s.bt_playstatus = if ps.position_ms == 0 && ps.duration_ms == 0 {
-                    None
-                } else {
-                    Some(ps)
-                };
-            });
-        }
-        ServerMsg::VolumeChanged { level, .. } => {
-            crate::state::with_mut(|s| {
-                s.master_volume = level;
+                s.master_volume = Some(level);
             });
         }
         ServerMsg::NetworkChanged(state) => {
@@ -319,6 +449,8 @@ fn dispatch(msg: ServerMsg) {
             crate::state::with_mut(|s| {
                 s.config = Some(*config);
                 s.config_dirty = false;
+                // This answers a request, and the services come before that without being asked.
+                s.services.greeted = true;
                 s.boot_config_received = true;
             });
         }
@@ -342,27 +474,15 @@ fn dispatch(msg: ServerMsg) {
             // visible). No heavy page update() runs for level messages.
             crate::graphics::ovation::note_levels(left_rms, right_rms, left_peak, right_peak);
         }
-        ServerMsg::SpotifyStatus(status) => {
-            crate::state::with_mut(|s| {
-                if status.is_playing {
-                    s.stage_source_override = None;
-                }
-                // Also keep track in sync for backward compat
-                s.track = status.track.clone();
-                s.spotify_status = Some(status);
-            });
+        ServerMsg::Services(list) => {
+            crate::state::with_mut(|s| s.services.set_list(list));
         }
-        ServerMsg::SendspinStatus(status) => {
-            crate::state::with_mut(|s| {
-                if status.is_playing {
-                    s.stage_source_override = None;
-                }
-                if let Some(ref mut cfg) = s.config {
-                    cfg.sendspin_output_delay_ms = status.output_delay_ms;
-                    cfg.sendspin_enabled = status.enabled;
-                }
-                s.sendspin_status = Some(status);
-            });
+        ServerMsg::Playing { service, playing } => {
+            let now = crate::dom::time_of_day();
+            crate::state::with_mut(|s| s.services.set_playing(service, *playing, now));
+        }
+        ServerMsg::InFront(service) => {
+            crate::state::with_mut(|s| s.services.set_front(service));
         }
         ServerMsg::EqState(state) => {
             crate::state::with_mut(|s| s.eq_state = Some(state));
@@ -412,25 +532,16 @@ fn dispatch(msg: ServerMsg) {
             crate::state::with_mut(|s| s.audio_waveform = Some(samples));
         }
         ServerMsg::GroupStatus(status) => {
-            crate::state::with_mut(|s| {
-                // Keep the cached config in sync with live group state. SaveConfig
-                // builds its payload from s.config, so without this a stale
-                // group_enabled/name/channel would clobber a runtime toggle (e.g.
-                // silently re-enable a group the user turned off).
-                if let Some(cfg) = s.config.as_mut() {
-                    cfg.group_enabled = status.enabled;
-                    cfg.group_name = status.group_name.clone();
-                    cfg.group_channel = status.channel.clone();
-                }
-                s.group_status = Some(status);
-            });
+            crate::state::with_mut(|s| s.group_status = Some(status));
         }
         ServerMsg::BootMode {
             safe_mode,
             boot_source,
+            chips_stuck,
         } => {
             crate::state::with_mut(|s| {
                 s.safe_mode = safe_mode;
+                s.chips_stuck = chips_stuck;
                 if !boot_source.is_empty() {
                     s.boot_source = boot_source;
                 }
@@ -465,57 +576,26 @@ fn dispatch(msg: ServerMsg) {
                 s.mic_right_peak = right_peak;
             });
         }
-        ServerMsg::VoiceStatus(status) => {
-            crate::state::with_mut(|s| {
-                s.voice_status = Some(status);
-            });
-        }
     }
 
-    // Mini now-playing bar: surgical update independent of the page `cares` gate,
-    // so it stays correct on every tab. Keyed on now-playing messages;
-    // the state write already happened in the match above.
-    if matches!(msg_tag, "SpotifyStatus" | "TrackChanged" | "SendspinStatus") {
+    // The mini bar is on every page, so it doesn't depend on what the active one cares about.
+    if matches!(msg_tag, "Services" | "Playing" | "InFront") {
         crate::app::mini_update();
     }
 
     // Refresh the active surface only when it cares about this message, to
-    // avoid multi-Hz DOM thrashing (SystemStatus + SpotifyStatus + AudioLevels =
+    // avoid multi-Hz DOM thrashing (SystemStatus + Playing + AudioLevels =
     // several updates/sec) that flickers and resets form inputs.
     let active = crate::state::with(|s| s.active_page.clone());
     let hash = crate::dom::window().location().hash().unwrap_or_default();
     let segments = crate::router::parse_path(&hash);
     let leaf = segments.last().map(|s| s.as_str());
-    // Devices page: ~1Hz now-playing updates (progress / volume / metadata) must
-    // not rebuild the whole page — that would leak a click closure per button
-    // every tick. Update only the now-playing card surgically and stop.
-    if active == "settings"
-        && leaf == Some("devices")
-        && matches!(
-            msg_tag,
-            "BluetoothPlayStatus" | "VolumeChanged" | "BluetoothTrack"
-        )
-    {
-        crate::pages::bluetooth::update_now_playing();
-        return;
-    }
-
     let cares = match (active.as_str(), msg_tag) {
         // Home: now-playing + device glance.
         (
             "home",
-            "SpotifyStatus"
-            | "SendspinStatus"
-            | "TrackChanged"
-            | "SystemStatus"
-            | "SubsystemStatus"
-            | "GroupStatus"
-            | "VolumeChanged"
-            | "BootMode"
-            | "BluetoothStatus"
-            | "BluetoothTrack"
-            | "BluetoothPlayStatus"
-            | "BluetoothEvent",
+            "Services" | "Playing" | "InFront" | "SystemStatus" | "GroupStatus" | "VolumeChanged"
+            | "BootMode",
         ) => true,
         // Sound: levels, visualizations, EQ/DRC/DSP, volume.
         (
@@ -525,7 +605,7 @@ fn dispatch(msg: ServerMsg) {
             | "AudioPowerState",
         ) => true,
         ("lights", "LedStateChanged") => true,
-        ("speakers", "GroupStatus") => true,
+        ("speakers", "GroupStatus" | "VolumeChanged") => true,
         // Settings sub-pages, gated by the leaf route segment.
         ("settings", "NetworkChanged" | "WifiConnectResult") if leaf == Some("network") => true,
         ("settings", "BluetoothEvent" | "BluetoothStatus" | "GroupStatus")
@@ -533,7 +613,7 @@ fn dispatch(msg: ServerMsg) {
         {
             true
         }
-        ("settings", "SendspinStatus" | "VoiceStatus") if leaf == Some("integrations") => true,
+        ("settings", "Services" | "Playing") if leaf == Some("services") => true,
         ("settings", "LogEntries") if leaf == Some("logs") => true,
         ("settings", "SystemStatus" | "SubsystemStatus") if leaf == Some("status") => true,
         // Setup wizard cares about WiFi join results.

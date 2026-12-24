@@ -14,28 +14,36 @@ mod crashlog;
 #[cfg(target_os = "linux")]
 mod debug;
 mod debugger;
+mod entrance;
 mod esphome;
 mod group;
+mod home;
 #[cfg(target_os = "linux")]
 mod homeassistant;
+mod http;
 #[cfg(target_os = "linux")]
 mod led;
+#[cfg(target_os = "linux")]
+mod lights;
 mod manager;
 #[cfg(target_os = "linux")]
 mod mcu;
 #[cfg(target_os = "linux")]
 mod network;
-#[cfg(target_os = "linux")]
+mod noise;
+mod plugin;
+mod press;
+mod restart;
 mod sendspin;
 #[cfg(target_os = "linux")]
 mod sense;
-#[cfg(target_os = "linux")]
 mod spotify;
+mod ssh;
 mod subsystem;
+mod tickets;
 mod voice;
 #[cfg(target_os = "linux")]
 mod vpn;
-mod wakeword;
 #[cfg(target_os = "linux")]
 mod watchdog;
 #[cfg(target_os = "linux")]
@@ -105,6 +113,7 @@ async fn main() -> anyhow::Result<()> {
             eprintln!("Warning: could not rotate encore.log: {}", e);
         }
         let file_layer = match crashlog::RotatingWriter::new(
+            &crashlog::LOGBOOK,
             std::path::PathBuf::from("/lsync/encore/encore.log"),
             crashlog::LOG_MAX_BYTES,
         ) {
@@ -143,6 +152,14 @@ async fn main() -> anyhow::Result<()> {
 
     #[cfg(not(target_os = "linux"))]
     tracing_subscriber::fmt::init();
+
+    // The settings hold the Wi-Fi password, and not everything on this speaker runs as root any
+    // more. Saving them does this too, but someone who never changes anything is safe as well.
+    #[cfg(target_os = "linux")]
+    let _ = std::fs::set_permissions(
+        "/lsync/encore/config.toml",
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    );
 
     info!("Encore v{} starting", encore_common::VERSION);
 
@@ -194,11 +211,14 @@ async fn main() -> anyhow::Result<()> {
 
     #[cfg(target_os = "linux")]
     {
+        use plugin::desk::{Asker, Desk, Referee};
+        use plugin::settings::SettingsFile;
         use std::sync::Arc;
         use std::time::Duration;
         use tokio::sync::mpsc;
 
         // ── MCU (I2C hardware driver, shared with LED subsystem) ──
+        ssh::start();
         let mcu = match mcu::Mcu::open() {
             Ok(mut m) => {
                 info!("MCU: opened I2C bus");
@@ -212,25 +232,6 @@ async fn main() -> anyhow::Result<()> {
                 None
             }
         };
-
-        // ── Prepare web dashboard channels ──
-        // ws_tx was created above (before tracing init) so the log layer
-        // can broadcast from the very first event.
-        let ap_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (network_cmd_tx, network_cmd_rx) = mpsc::channel::<network::NetworkCmd>(32);
-        let (voice_sub_cmd_tx, voice_sub_cmd_rx) = mpsc::channel::<voice::VoiceSubsystemCmd>(16);
-        let mut web = web::WebSubsystem::new(None);
-        web.set_ws_tx(ws_tx.clone());
-        web.set_ap_active(ap_active.clone());
-        web.set_safe_mode(safe_mode);
-        web.set_boot_source(boot_source.clone());
-        web.set_voice_cmd_tx(voice_sub_cmd_tx.clone());
-        web.set_network_cmd_tx(network_cmd_tx.clone());
-        let debug_state = Arc::new(debug::DebugState::new());
-        web.set_debug_state(debug_state);
-        let client_rx = web.take_client_rx();
-        let status_rx = mgr.take_status_rx();
-        web.set_status_rx(status_rx);
 
         // LED command channel — created early so the audio and network subsystems can
         // drive the ring (mic-mute indicator, wifi-setup feedback) before the
@@ -246,32 +247,98 @@ async fn main() -> anyhow::Result<()> {
             (None, None)
         };
 
-        // ── Audio subsystem (mixer thread + hardware init) ──
         let (audio_cmd_tx, audio_cmd_rx) = mpsc::channel::<audio::subsystem::AudioCmd>(32);
+        let (group_cmd_tx, group_cmd_rx) = mpsc::channel::<group::GroupCmd>(32);
+
+        // ── The desk, where all services come together ──
+        let settings = SettingsFile::at("/lsync/encore/config.toml");
+        if let Err(e) = settings.try_read() {
+            tracing::error!(
+                "Config: /lsync/encore/config.toml can't be used, starting with the \
+                 default settings: {}. Fix the file and reboot. Saving settings before \
+                 that starts a new file and keeps this one as config.toml.bad.",
+                e
+            );
+        }
+        let (volume_tx, volume_rx) = tokio::sync::watch::channel(led::DEFAULT_VOLUME);
+        // The ring is in charge of the volume if there is one, and says what it is.
+        let change_volume_here = {
+            let (led_tx, audio_tx) = (led_tx.clone(), audio_cmd_tx.clone());
+            let volume_tx = volume_tx.clone();
+            move |level: u8| {
+                if let Some(led_tx) = &led_tx {
+                    let _ = led_tx.try_send(led::LedCmd::SetVolume(level));
+                } else {
+                    let _ = audio_tx.try_send(audio::subsystem::AudioCmd::SetVolume(level));
+                    volume_tx.send_replace(level);
+                }
+            }
+        };
+        let group_tx_vol = group_cmd_tx.clone();
+        let volume = plugin::Volume {
+            level: volume_rx,
+            here: Arc::new(change_volume_here),
+            elsewhere: Arc::new(move |level| {
+                let _ = group_tx_vol.try_send(group::GroupCmd::ShareVolume(level));
+            }),
+        };
+
+        let (following_tx, following_rx) = tokio::sync::watch::channel(false);
+        let desk = Desk::open(
+            settings.clone(),
+            ws_tx.clone(),
+            group_cmd_tx.clone(),
+            following_rx.clone(),
+            volume.clone(),
+            voice::was_used_within,
+        );
+
+        // ── Prepare web dashboard channels ──
+        // ws_tx was created above (before tracing init) so the log layer
+        // can broadcast from the very first event.
+        let ap_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (spotify_setup_tx, spotify_setup_rx) = mpsc::channel(4);
+        let voice_key = voice::key::KeyStore::open(voice::key::FILE.into(), &press::PRESS);
+        let services = web::Services {
+            desk: desk.clone(),
+            settings: settings.clone(),
+            spotify: spotify_setup_tx,
+            voice_key: voice_key.clone(),
+        };
+        let mut web = web::WebSubsystem::new(None, services);
+        web.set_ws_tx(ws_tx.clone());
+        web.set_ap_active(ap_active.clone());
+        web.set_safe_mode(safe_mode);
+        web.set_boot_source(boot_source.clone());
+        let debug_state = Arc::new(debug::DebugState::new());
+        web.set_debug_state(debug_state);
+        let client_rx = web.take_client_rx();
+        let status_rx = mgr.take_status_rx();
+        web.set_status_rx(status_rx);
+
+        // ── Audio subsystem (mixer thread + hardware init) ──
         let mut audio = audio::subsystem::AudioSubsystem::new(audio_cmd_rx);
         audio.set_ws_tx(ws_tx.clone());
         if let Some(ref tx) = led_tx {
             audio.set_led_tx(tx.clone());
         }
         {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
+            let cfg = settings.read();
             audio.apply_power_config(&cfg.audio);
             audio.apply_eq_config(&cfg.eq);
             audio.apply_drc_config(&cfg.drc);
         }
 
         // Create MixerSlots for each audio consumer BEFORE starting audio subsystem
-        let spotify_slot = audio.add_source().slot;
-        let spotify_slot_btn = spotify_slot.clone();
-        let bt_slot = audio.add_source().slot;
-        let wyoming_slot = audio.add_source().slot;
-        // Mark Wyoming as the voice/TTS source so the mixer ducks music while it plays.
-        wyoming_slot.set_voice(true);
+        let spotify_plug = desk.join(&spotify::CARD, audio.add_source().slot);
+        let phone_plug = desk.join(&bluetooth::CARD, audio.add_source().slot);
+        let sendspin_plug = desk.join(&sendspin::CARD, audio.add_source().slot);
+        let voice_plug = desk.join(&voice::CARD, audio.add_source().slot);
+        mgr.start(Box::new(Referee {
+            desk: desk.clone(),
+            voice: voice_plug.sound.clone(),
+        }));
         let network_slot = audio.add_source().slot; // group follower writes here
-        let sendspin_slot = audio.add_source().slot;
 
         // Network tap: mixer writes post-EQ/DRC audio here when active (leader reads)
         let network_tap = crate::audio::mixer::MixerSlot::new();
@@ -282,20 +349,12 @@ async fn main() -> anyhow::Result<()> {
             network_slot.clone(),
         );
 
-        // Create capture consumers for mic audio (16kHz mono S16 from DSP left channel)
-        let wyoming_mic = audio.add_capture_consumer(audio::capture::CaptureChannel::Left);
-        let wakeword_mic = audio.add_capture_consumer(audio::capture::CaptureChannel::Left);
-
-        // Mic monitor consumers (one per beamformed channel for VU meters)
-        let mic_monitor_l = audio.add_capture_consumer(audio::capture::CaptureChannel::Left);
-        let mic_monitor_r = audio.add_capture_consumer(audio::capture::CaptureChannel::Right);
-        // Acoustic-sense consumer + playback-idle gate flag (must be grabbed before
-        // the audio subsystem starts, like the other capture consumers).
-        let sense_mic = audio.add_capture_consumer(audio::capture::CaptureChannel::Left);
+        let microphone = audio.microphone();
+        // The room sensor ignores what it hears while the speaker itself makes noise.
         let playback_flag = audio.playback_active_flag();
-        let mic_test_active = audio.mic_test_flag();
+        let mic_mute = audio.mic_mute(audio_cmd_tx.clone());
+        let is_mic_muted = audio.is_mic_muted();
         let thermal_flag = audio.thermal_flag();
-        let audio_mic_muted = audio.mic_muted_flag();
 
         mgr.start(Box::new(audio));
 
@@ -340,32 +399,13 @@ async fn main() -> anyhow::Result<()> {
             });
         }
 
-        // ── Mic monitor task (computes levels from capture, sends to dashboard) ──
-        {
-            let ws_tx_mic = ws_tx.clone();
-            let active = mic_test_active;
-            let mut left_rx = mic_monitor_l.rx;
-            let mut right_rx = mic_monitor_r.rx;
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        Some(l_chunk) = left_rx.recv() => {
-                            if !active.load(std::sync::atomic::Ordering::Relaxed) { continue; }
-                            let r_chunk = right_rx.try_recv().ok();
-                            let (l_rms, l_peak) = mic_compute_levels(&l_chunk);
-                            let (r_rms, r_peak) = r_chunk.map(|c| mic_compute_levels(&c)).unwrap_or((0.0, 0.0));
-                            let msg = encore_common::protocol::ServerMsg::MicLevels {
-                                left_rms: l_rms, right_rms: r_rms,
-                                left_peak: l_peak, right_peak: r_peak,
-                            };
-                            let _ = ws_tx_mic.send(serde_json::to_string(&msg).unwrap_or_default());
-                        }
-                        Some(_) = right_rx.recv() => { /* drain R when L hasn't arrived */ }
-                        else => break,
-                    }
-                }
-            });
-        }
+        // ── Microphone test on the Sound page ──
+        let (level_test_tx, level_test_rx) = mpsc::channel::<bool>(8);
+        tokio::spawn(audio::level_test::run(
+            microphone.clone(),
+            level_test_rx,
+            ws_tx.clone(),
+        ));
 
         // ── Watchdog (feeds both Linux /dev/watchdog AND MCU I2C heartbeat) ──
         let mut wdt = watchdog::WatchdogSubsystem::new();
@@ -376,11 +416,7 @@ async fn main() -> anyhow::Result<()> {
 
         // ── Resolve group peer_id early (before mDNS starts advertising) ──
         let group_peer_id = {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
-            cfg.group.peer_id.clone().unwrap_or_else(|| {
+            settings.read().group.peer_id.unwrap_or_else(|| {
                 let id = format!(
                     "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
                     rand_u32(),
@@ -389,19 +425,15 @@ async fn main() -> anyhow::Result<()> {
                     rand_u16(),
                     rand_u48()
                 );
-                let mut save_cfg = cfg;
-                save_cfg.group.peer_id = Some(id.clone());
-                let _ = save_cfg.save(std::path::Path::new("/lsync/encore/config.toml"));
+                let _ = settings.change(|c| c.group.peer_id = Some(id.clone()));
                 id
             })
         };
 
         // ── Network ──
+        let (network_cmd_tx, network_cmd_rx) = mpsc::channel::<network::NetworkCmd>(32);
         let mdns_services = {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
+            let cfg = settings.read();
             let group_txt = group::discovery::format_txt_records(
                 &group_peer_id,
                 &cfg.group.group_name,
@@ -411,7 +443,7 @@ async fn main() -> anyhow::Result<()> {
                     _ => group::wire::ChannelAssignment::Stereo,
                 },
             );
-            let mut services = vec![
+            vec![
                 network::mdns::MdnsService {
                     service_type: "_encore._tcp".into(),
                     instance_name: cfg.device.name.clone(),
@@ -419,40 +451,12 @@ async fn main() -> anyhow::Result<()> {
                     txt: vec!["VERSION=1.0".into()],
                 },
                 network::mdns::MdnsService {
-                    service_type: "_spotify-connect._tcp".into(),
-                    instance_name: cfg.device.name.clone(),
-                    port: spotify::ZEROCONF_PORT,
-                    txt: vec!["VERSION=1.0".into(), "CPath=/".into()],
-                },
-                network::mdns::MdnsService {
                     service_type: "_encore-group._tcp".into(),
                     instance_name: cfg.device.name.clone(),
                     port: group::peer::GROUP_PORT,
                     txt: group_txt,
                 },
-            ];
-            if cfg.sendspin.enabled {
-                let port = if cfg.sendspin.port == 0 {
-                    sendspin::DEFAULT_PORT
-                } else {
-                    cfg.sendspin.port
-                };
-                services.push(network::mdns::MdnsService {
-                    service_type: "_sendspin._tcp".into(),
-                    instance_name: cfg.device.name.clone(),
-                    port,
-                    txt: vec![
-                        format!("path={}", sendspin::WS_PATH),
-                        format!("name={}", cfg.device.name),
-                    ],
-                });
-            }
-            let voice_spec = voice_mdns_spec_for_config(&cfg);
-            let hostname = network::sanitize_hostname(&cfg.device.name);
-            if let Some(voice_svc) = network::build_voice_mdns_service(&voice_spec, &hostname) {
-                services.push(voice_svc);
-            }
-            services
+            ]
         };
         // Discovery channels: mDNS → forwarding task → group subsystem
         let (mdns_discovery_tx, mut mdns_discovery_rx) =
@@ -475,6 +479,7 @@ async fn main() -> anyhow::Result<()> {
         });
 
         let mut net_sub = network::NetworkSubsystem::new(
+            settings.clone(),
             Some(ws_tx.clone()),
             Some(network_cmd_rx),
             ap_active.clone(),
@@ -490,10 +495,7 @@ async fn main() -> anyhow::Result<()> {
 
         // ── VPN (WireGuard tunnel) ──
         {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
+            let cfg = settings.read();
             if cfg.vpn.enabled && cfg.vpn.private_key.is_some() {
                 mgr.start(Box::new(vpn::VpnSubsystem::new(cfg.vpn)));
             } else {
@@ -504,39 +506,22 @@ async fn main() -> anyhow::Result<()> {
         // ── Web dashboard ──
         mgr.start(Box::new(web));
 
-        // ── Spotify + BT command channels (created early for group wiring) ──
-        let (spotify_cmd_tx, spotify_cmd_rx) = mpsc::channel(8);
         let (bt_cmd_tx, bt_cmd_rx) = mpsc::channel(8);
 
         // ── Group (multi-speaker sync) ──
-        let (group_cmd_tx, group_cmd_rx) = mpsc::channel::<group::GroupCmd>(32);
-
-        // Suspend channels: group → audio sources (true = suspend, false = resume).
-        // watch, not mpsc: the group signals the *latest* desired state and must
-        // never block on a source that isn't draining (idle Spotify / a busy
-        // Wyoming session) — a blocking send there would wedge the group loop.
-        let (spotify_suspend_tx, spotify_suspend_rx) = tokio::sync::watch::channel(false);
-        let (bt_suspend_tx, bt_suspend_rx) = tokio::sync::watch::channel(false);
-        let (wyoming_suspend_tx, wyoming_suspend_rx) = tokio::sync::watch::channel(false);
-        let (sendspin_suspend_tx, sendspin_suspend_rx) = tokio::sync::watch::channel(false);
         // Mesh signal: group → BT (advertised name + coordinator-only
         // discoverability when meshed).
-        let (bt_name_tx, bt_name_rx) = mpsc::channel::<group::BtMeshSignal>(8);
+        let (bt_mesh_tx, bt_mesh_rx) = mpsc::channel::<group::BtMeshSignal>(8);
+        let spotify_zone;
 
-        let group_vol_sync_rx: Option<mpsc::Receiver<u8>>;
         {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
+            let cfg = settings.read();
 
-            let channel = match cfg.group.channel.as_str() {
-                "left" => group::wire::ChannelAssignment::Left,
-                "right" => group::wire::ChannelAssignment::Right,
-                _ => group::wire::ChannelAssignment::Stereo,
-            };
+            let channel = group::wire::ChannelAssignment::from_name(&cfg.group.channel);
 
             let mut group_sub = group::GroupSubsystem::new(
+                settings.clone(),
+                volume.clone(),
                 group_peer_id.clone(),
                 cfg.device.name.clone(),
                 cfg.group.group_name.clone(),
@@ -550,134 +535,51 @@ async fn main() -> anyhow::Result<()> {
                 cfg.group.party_mode,
             );
             group_sub.set_ws_tx(ws_tx.clone());
-            group_sub.set_spotify_tx(spotify_cmd_tx.clone());
+            group_sub.set_desk(desk.clone());
             group_sub.set_discovery_rx(group_discovery_rx);
-            // Volume sync: group sends u8 → forward to audio subsystem (spawned after led_tx exists)
-            let (vol_sync_tx, vol_sync_rx) = mpsc::channel::<u8>(8);
-            group_sub.set_volume_tx(vol_sync_tx);
-            group_vol_sync_rx = Some(vol_sync_rx);
-            group_sub.add_suspend_tx(spotify_suspend_tx);
-            group_sub.add_suspend_tx(bt_suspend_tx);
-            group_sub.add_suspend_tx(wyoming_suspend_tx);
-            group_sub.add_suspend_tx(sendspin_suspend_tx);
+            group_sub.set_following_tx(following_tx);
             // BT mesh: the group tells the BT subsystem the mesh name to advertise.
-            group_sub.set_bt_name_tx(bt_name_tx);
-            group_sub.set_mesh_enabled(cfg.bluetooth.mesh_enabled);
-
-            // Spotify-zone signal: group decides (advertise, zone_name); forward it
-            // to the network subsystem as a NetworkCmd. Mirrors the mDNS→group
-            // forwarder above. Keeps GroupSubsystem free of cfg(linux) network types.
-            let (zone_tx, mut zone_rx) = mpsc::channel::<(bool, String)>(4);
-            group_sub.set_zone_tx(zone_tx);
-            {
-                let net_tx = network_cmd_tx.clone();
-                tokio::spawn(async move {
-                    while let Some((advertise, name)) = zone_rx.recv().await {
-                        let _ = net_tx
-                            .try_send(network::NetworkCmd::SetSpotifyZone { advertise, name });
-                    }
-                });
-            }
-
+            group_sub.set_bt_name_tx(bt_mesh_tx);
+            group_sub.set_bt_cmd_tx(bt_cmd_tx.clone());
+            spotify_zone = group_sub.zone();
             mgr.start(Box::new(group_sub));
         }
 
-        let (sendspin_cmd_tx, sendspin_cmd_rx) = mpsc::channel::<sendspin::SendspinCmd>(16);
-
-        // ── Music source arbitration ("last-source-wins") ──
-        // When one music source starts playing, pause other active music sources
-        // so Bluetooth, Spotify, and Sendspin never play over each other. Voice
-        // (Wyoming) is unaffected and continues to duck whichever music source is active.
-        let (source_started_tx, mut source_started_rx) = mpsc::channel::<&'static str>(8);
-        {
-            let spotify_tx_arb = spotify_cmd_tx.clone();
-            let bt_tx_arb = bt_cmd_tx.clone();
-            let sendspin_tx_arb = sendspin_cmd_tx.clone();
-            tokio::spawn(async move {
-                use encore_common::protocol::{BtAction, SendspinAction, SpotifyAction};
-                while let Some(source) = source_started_rx.recv().await {
-                    match source {
-                        "bluetooth" => {
-                            info!("Audio focus: Bluetooth started — pausing Spotify & Sendspin");
-                            let _ = spotify_tx_arb.try_send(SpotifyAction::Pause);
-                            let _ = sendspin_tx_arb
-                                .try_send(sendspin::SendspinCmd::Control(SendspinAction::Pause));
-                        }
-                        "spotify" => {
-                            info!("Audio focus: Spotify started — pausing Bluetooth & Sendspin");
-                            let _ = bt_tx_arb.try_send(BtAction::Transport {
-                                key: "pause".into(),
-                            });
-                            let _ = sendspin_tx_arb
-                                .try_send(sendspin::SendspinCmd::Control(SendspinAction::Pause));
-                        }
-                        "sendspin" => {
-                            info!("Audio focus: Sendspin started — pausing Bluetooth & Spotify");
-                            let _ = bt_tx_arb.try_send(BtAction::Transport {
-                                key: "pause".into(),
-                            });
-                            let _ = spotify_tx_arb.try_send(SpotifyAction::Pause);
-                        }
-                        _ => {}
-                    }
-                }
-            });
-        }
-
         // ── Spotify Connect ──
-        {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
-            if cfg.spotify.enabled {
-                let mut spotify_sub = spotify::SpotifySubsystem::new(
-                    spotify_slot,
-                    Some(cfg.device.name.clone()),
-                    Some(spotify_cmd_rx),
-                    Some(ws_tx.clone()),
-                );
-                spotify_sub.set_suspend_rx(spotify_suspend_rx);
-                spotify_sub.set_group_tx(group_cmd_tx.clone());
-                spotify_sub.set_source_started_tx(source_started_tx.clone());
-                mgr.start(Box::new(spotify_sub));
-            } else {
-                info!("Spotify: disabled in config, skipping");
-            }
-        }
+        // Started even if it is switched off, so that the switch works at once.
+        mgr.start(Box::new(spotify_plug.runner(|plug| {
+            let links = spotify::Links {
+                setup: spotify_setup_rx,
+                settings: settings.follow(spotify::Settings::from),
+                zone: spotify_zone,
+                network: network_cmd_tx.clone(),
+            };
+            spotify::Spotify::new(plug, links)
+        })));
+
+        // ── Music Assistant ──
+        mgr.start(Box::new(sendspin_plug.runner(|plug| {
+            let announce = announcer(&network_cmd_tx, sendspin::ANNOUNCED_AS, sendspin::details);
+            let key = sendspin::KEY.into();
+            sendspin::Sendspin::new(plug, settings.clone(), key, announce)
+        })));
 
         // ── Bluetooth A2DP sink ──
-        let bt_connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
         {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
+            let cfg = settings.read();
             if cfg.bluetooth.enabled {
                 let mut bt_sub = bluetooth::BluetoothSubsystem::new(
-                    bt_slot,
-                    Some(cfg.device.name.clone()),
-                    Some(bt_cmd_rx),
-                    Some(ws_tx.clone()),
+                    phone_plug,
+                    settings.clone(),
+                    cfg.device.name.clone(),
+                    bt_cmd_rx,
+                    bt_mesh_rx,
+                    ws_tx.clone(),
                 );
-                bt_sub.set_connected_flag(bt_connected.clone());
                 bt_sub.set_latency_target_ms(cfg.bluetooth.latency_target_ms);
-                bt_sub.set_suspend_rx(bt_suspend_rx);
                 bt_sub.set_group_tx(group_cmd_tx.clone());
-                bt_sub.set_source_started_tx(source_started_tx.clone());
-                bt_sub.set_bt_name_rx(bt_name_rx);
-                // AVRCP absolute volume: source's volume slider -> our master
-                // volume, routed through the LED subsystem (the volume authority
-                // that applies to audio, group, dashboard and the LED ring).
-                if let Some(ref ltx) = led_tx {
-                    let (avrcp_vol_tx, mut avrcp_vol_rx) = mpsc::channel::<u8>(8);
-                    let ltx = ltx.clone();
-                    tokio::spawn(async move {
-                        while let Some(level) = avrcp_vol_rx.recv().await {
-                            let _ = ltx.try_send(led::LedCmd::SetVolume(level));
-                        }
-                    });
-                    bt_sub.set_avrcp_vol_tx(avrcp_vol_tx);
+                if let Some(ref tx) = led_tx {
+                    bt_sub.set_led_tx(tx.clone());
                 }
                 mgr.start(Box::new(bt_sub));
             } else {
@@ -685,152 +587,60 @@ async fn main() -> anyhow::Result<()> {
             }
         }
 
-        // ── Sendspin (Music Assistant synchronized audio player) ──
-        // Always spawn the subsystem so toggling Sendspin on/off in the dashboard
-        // takes effect live without a reboot (idles cleanly when disabled).
-        let sendspin_playing = {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
-            let mut ss_sub = sendspin::SendspinSubsystem::new(
-                cfg.sendspin,
-                cfg.device.name.clone(),
-                cfg.audio.master_volume,
-                sendspin_slot,
-                Some(sendspin_cmd_rx),
-            );
-            let playing_flag = ss_sub.playing_flag();
-            ss_sub.set_ws_tx(ws_tx.clone());
-            ss_sub.set_suspend_rx(sendspin_suspend_rx);
-            ss_sub.set_source_started_tx(source_started_tx);
-            // Forward Sendspin server/command volume updates to Encore's volume authority.
-            let (ss_vol_tx, mut ss_vol_rx) = mpsc::channel::<u8>(8);
-            let led_tx_ss = led_tx.clone();
-            let audio_tx_ss = audio_cmd_tx.clone();
-            tokio::spawn(async move {
-                while let Some(level) = ss_vol_rx.recv().await {
-                    if let Some(ref ltx) = led_tx_ss {
-                        let _ = ltx.try_send(led::LedCmd::SetVolume(level));
-                    } else {
-                        let _ = audio_tx_ss.try_send(audio::subsystem::AudioCmd::SetVolume(level));
-                    }
-                }
-            });
-            ss_sub.set_vol_tx(ss_vol_tx);
-            mgr.start(Box::new(ss_sub));
-            playing_flag
-        };
-
         // ── LED ring ──
-        let vol_step = {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
-            cfg.audio.volume_ring_step
-        };
+        let voice_ring = voice::ring::Ring::default();
+        let vol_step = settings.read().audio.volume_ring_step;
         let button_rx = if let (Some(mcu), Some(led_rx)) = (mcu, led_rx) {
             let (button_tx, button_rx) = mpsc::channel::<led::ButtonAction>(32);
             let mut led_sub =
                 led::LedSubsystem::new(led_rx, audio_cmd_tx.clone(), button_tx, mcu, vol_step);
             led_sub.set_ws_tx(ws_tx.clone());
             led_sub.set_group_tx(group_cmd_tx.clone());
+            led_sub.set_volume_tx(volume_tx);
+            led_sub.set_voice_ring(voice_ring.clone());
             mgr.start(Box::new(led_sub));
             Some(button_rx)
         } else {
             None
         };
 
-        // ── Group volume sync (deferred until led_tx exists) ──
-        if let Some(mut vol_sync_rx) = group_vol_sync_rx {
-            let led_tx_vol = led_tx.clone();
-            let audio_tx_vol = audio_cmd_tx.clone();
-            tokio::spawn(async move {
-                while let Some(level) = vol_sync_rx.recv().await {
-                    if let Some(ref tx) = led_tx_vol {
-                        let _ = tx.try_send(led::LedCmd::SetVolume(level));
-                    } else {
-                        let _ = audio_tx_vol.try_send(audio::subsystem::AudioCmd::SetVolume(level));
-                    }
-                }
-            });
-        }
-
-        // ── Voice satellite (ESPHome Native API or Wyoming, mutually exclusive) ──
-        let voice_led_tx = led_tx.clone();
-
-        // Voice session channels (VoiceCmd feedback from voice satellite → voice session)
-        let (voice_cmd_tx, voice_cmd_rx) = mpsc::channel::<wakeword::VoiceCmd>(8);
-        let (voice_event_tx, _voice_event_rx) = mpsc::channel::<wakeword::VoiceEvent>(8);
-
-        let wyoming_interruptible = {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
-            let runtime_cfg = voice_runtime_config_from_file(&cfg);
-            let mut voice_sub = voice::VoiceSubsystem::new(
-                runtime_cfg,
-                wyoming_slot,
-                Some(wyoming_mic),
-                Some(voice_sub_cmd_rx),
-                Some(voice_cmd_tx),
-                voice_led_tx,
-                Some(ws_tx.clone()),
-                cfg.audio.master_volume,
-            );
-            let (voice_vol_tx, mut voice_vol_rx) = mpsc::channel::<u8>(8);
-            let led_tx_voice_vol = led_tx.clone();
-            let audio_tx_voice_vol = audio_cmd_tx.clone();
-            tokio::spawn(async move {
-                while let Some(level) = voice_vol_rx.recv().await {
-                    if let Some(ref ltx) = led_tx_voice_vol {
-                        let _ = ltx.try_send(led::LedCmd::SetVolume(level));
-                    } else {
-                        let _ = audio_tx_voice_vol
-                            .try_send(audio::subsystem::AudioCmd::SetVolume(level));
-                    }
-                }
-            });
-            voice_sub.set_vol_tx(voice_vol_tx);
-            let flag = voice_sub.interruptible_flag();
-            voice_sub.set_suspend_rx(wyoming_suspend_rx);
-            mgr.start(Box::new(voice_sub));
-            flag
+        // ── Voice assistant ──
+        let (top, touches) = voice::Top::new();
+        let parts = voice::Parts {
+            microphone: microphone.clone(),
+            muted: is_mic_muted,
+            ring: voice_ring,
+            touches,
+            esphome: voice::Way {
+                assistant: Arc::new(esphome::Esphome {
+                    mac: home::mac_address,
+                }),
+                announce: announcer(&network_cmd_tx, esphome::ANNOUNCED_AS, |name| {
+                    esphome::details(name, home::mac_address())
+                }),
+            },
+            wyoming: voice::Way {
+                assistant: Arc::new(wyoming::Wyoming),
+                announce: announcer(&network_cmd_tx, wyoming::ANNOUNCED_AS, |_| vec![]),
+            },
+            key: voice_key.follow(),
         };
-
-        // Voice session task — wake word detection + session state machine
-        {
-            let led_tx_voice = led_tx.clone();
-            let detector = Box::new(wakeword::detector::StubDetector);
-            tokio::spawn(async move {
-                wakeword::voice_session_task(
-                    wakeword_mic,
-                    voice_cmd_rx,
-                    voice_event_tx,
-                    led_tx_voice,
-                    detector,
-                )
-                .await;
-            });
-        }
+        mgr.start(Box::new(
+            voice_plug.runner(|plug| voice::Voice::new(plug, &settings, parts)),
+        ));
 
         // ── Acoustic sensing (optional — gated on [sense] enabled) ──
         // Channel to the HA bridge: the SenseSubsystem emits SenseUpdate, HA publishes
         // encore/<device>/sense/*. `sense_rx_for_ha` is only Some when sense is enabled,
         // so the HA bridge uses its safe `pending()` path otherwise.
         let (sense_device_name, sense_rx_for_ha) = {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
+            let cfg = settings.read();
             let device_name = cfg.device.name.clone();
             let (sense_tx, sense_rx) = mpsc::channel::<sense::SenseUpdate>(32);
             let rx_for_ha = if cfg.sense.enabled {
                 let mut sense_sub = sense::SenseSubsystem::new(
                     cfg.sense.clone(),
-                    sense_mic,
+                    microphone,
                     playback_flag,
                     sense_tx,
                 );
@@ -841,8 +651,6 @@ async fn main() -> anyhow::Result<()> {
                 Some(sense_rx)
             } else {
                 info!("Sense: disabled in config, skipping");
-                // Drop the unused capture handles so they don't warn.
-                let _ = (sense_mic, playback_flag, sense_tx);
                 None
             };
             (device_name, rx_for_ha)
@@ -855,34 +663,27 @@ async fn main() -> anyhow::Result<()> {
                 let mut ha_sub =
                     homeassistant::HomeAssistantSubsystem::new(host, port, user, pass, Some(ha_tx));
                 ha_sub.set_ws_rx(ws_tx.subscribe());
+                ha_sub.set_speaker_id(load_ha_speaker_id().as_deref());
                 if let Some(sense_rx) = sense_rx_for_ha {
                     ha_sub.set_sense_rx(sense_rx, &sense_device_name);
                 }
                 mgr.start(Box::new(ha_sub));
                 // Forward HA commands into the main routing pipeline
-                let audio_tx_ha = audio_cmd_tx.clone();
                 let led_tx_ha = led_tx.clone();
-                let spotify_tx_ha = spotify_cmd_tx.clone();
                 let group_tx_ha = group_cmd_tx.clone();
+                let (volume_ha, desk_ha) = (volume.clone(), desk.clone());
                 tokio::spawn(async move {
                     while let Some(msg) = ha_rx.recv().await {
                         use encore_common::protocol::ClientMsg;
                         match msg {
-                            ClientMsg::SetMasterVolume(level) => {
-                                if let Some(ref tx) = led_tx_ha {
-                                    let _ = tx.try_send(led::LedCmd::SetVolume(level));
-                                } else {
-                                    let _ = audio_tx_ha
-                                        .try_send(audio::subsystem::AudioCmd::SetVolume(level));
-                                }
-                            }
+                            ClientMsg::SetMasterVolume(level) => volume_ha.set_here(level),
                             ClientMsg::SetLed(anim) => {
                                 if let Some(ref tx) = led_tx_ha {
                                     let _ = tx.try_send(led::LedCmd::Animate(anim));
                                 }
                             }
-                            ClientMsg::SpotifyControl(action) => {
-                                let _ = spotify_tx_ha.try_send(action);
+                            ClientMsg::Order { service, order } => {
+                                desk_ha.order(service.as_deref(), order, Asker::HomeAssistant);
                             }
                             // The HA discovery advertises a Group Mode switch and a
                             // Group Volume number; forward them like the WS router
@@ -890,9 +691,8 @@ async fn main() -> anyhow::Result<()> {
                             ClientMsg::SetGroupEnabled(enabled) => {
                                 let _ = group_tx_ha.try_send(group::GroupCmd::SetEnabled(enabled));
                             }
-                            ClientMsg::SetGroupVolume(vol) => {
-                                let _ = group_tx_ha.try_send(group::GroupCmd::SetVolume(vol));
-                            }
+                            ClientMsg::SetGroupVolume(level) => volume_ha.set(level),
+
                             _ => {}
                         }
                     }
@@ -924,125 +724,38 @@ async fn main() -> anyhow::Result<()> {
 
         // ── Button routing task ──
         if let Some(mut button_rx) = button_rx {
-            let spotify_tx_btn = spotify_cmd_tx.clone();
-            let sendspin_tx_btn = sendspin_cmd_tx.clone();
-            let sendspin_playing_btn = sendspin_playing.clone();
-            let mut btn_ws_rx = ws_tx.subscribe();
-            let initial_spotify_enabled = encore_common::config::EncoreConfigFile::load(
-                std::path::Path::new("/lsync/encore/config.toml"),
-            )
-            .map(|c| c.spotify.enabled)
-            .unwrap_or(true);
-            let bt_tx_btn = bt_cmd_tx.clone();
-            let bt_connected_btn = bt_connected.clone();
-            let audio_tx_btn = audio_cmd_tx.clone();
+            let desk_btn = desk.clone();
+            let mic_mute_btn = mic_mute.clone();
+            let bt_cmd_tx_btn = bt_cmd_tx.clone();
             let network_cmd_tx_btn = network_cmd_tx.clone();
-            let group_tx_btn = group_cmd_tx.clone();
-            let wyoming_tx_btn = voice_sub_cmd_tx.clone();
-            let wyoming_interruptible_btn = wyoming_interruptible.clone();
-            let mic_muted = audio_mic_muted.clone();
             tokio::spawn(async move {
-                use encore_common::protocol::{BtAction, ServerMsg, SpotifyAction};
-                let mut last_play_pause: Option<std::time::Instant> = None;
-                let mut last_playing = ActiveMusicSource::None;
-                let mut sendspin_connected = false;
-                let mut spotify_enabled = initial_spotify_enabled;
-                loop {
-                    tokio::select! {
-                        ws_res = btn_ws_rx.recv() => {
-                            if let Ok(json) = ws_res {
-                                match serde_json::from_str::<ServerMsg>(&json) {
-                                    Ok(ServerMsg::SendspinStatus(st)) => {
-                                        sendspin_connected = st.connected;
-                                        if st.is_playing {
-                                            last_playing = ActiveMusicSource::Sendspin;
-                                        }
-                                    }
-                                    Ok(ServerMsg::SpotifyStatus(st)) => {
-                                        if st.is_playing {
-                                            last_playing = ActiveMusicSource::Spotify;
-                                        }
-                                    }
-                                    Ok(ServerMsg::ConfigLoaded(cfg)) => {
-                                        spotify_enabled = cfg.spotify_enabled;
-                                    }
-                                    _ => {}
-                                }
+                while let Some(action) = button_rx.recv().await {
+                    match action {
+                        led::ButtonAction::PlayPause => {
+                            if top.tap() {
+                                info!("Button: enough of the voice assistant");
+                            } else {
+                                info!("Button: play/pause");
+                                desk_btn.press();
                             }
-                            continue;
                         }
-                        maybe_action = button_rx.recv() => {
-                            let Some(action) = maybe_action else {
-                                break;
-                            };
-                            let interrupted_voice =
-                                wyoming_interruptible_btn.load(std::sync::atomic::Ordering::Acquire);
-                            // Any button press dismisses a ringing voice timer alert or interrupts TTS
-                            let _ = wyoming_tx_btn.try_send(voice::VoiceSubsystemCmd::CancelAlert);
-                            match action {
-                                led::ButtonAction::PlayPause => {
-                                    let now = std::time::Instant::now();
-                                    if last_play_pause
-                                        .is_some_and(|t| now.duration_since(t) < Duration::from_millis(600))
-                                    {
-                                        continue;
-                                    }
-                                    last_play_pause = Some(now);
-                                    if interrupted_voice {
-                                        info!("Button: play/pause consumed (interrupted voice)");
-                                        continue;
-                                    }
-                                    if sendspin_playing_btn.load(std::sync::atomic::Ordering::Acquire) {
-                                        info!("Button: play/pause (Sendspin)");
-                                        let _ = sendspin_tx_btn.try_send(sendspin::SendspinCmd::PlayPause);
-                                    } else if bt_connected_btn.load(std::sync::atomic::Ordering::Acquire) {
-                                        info!("Button: play/pause (Bluetooth)");
-                                        let _ = bt_tx_btn.try_send(BtAction::Transport {
-                                            key: "play_pause".into(),
-                                        });
-                                    } else {
-                                        let target = select_play_pause_target(
-                                            false,
-                                            spotify_slot_btn.is_active(),
-                                            sendspin_connected,
-                                            spotify_enabled,
-                                            last_playing,
-                                        );
-                                        match target {
-                                            PlayPauseTarget::Sendspin => {
-                                                info!("Button: play/pause (Sendspin)");
-                                                let _ = sendspin_tx_btn
-                                                    .try_send(sendspin::SendspinCmd::PlayPause);
-                                            }
-                                            PlayPauseTarget::SpotifyAndGroup => {
-                                                info!("Button: play/pause (Spotify)");
-                                                let _ = spotify_tx_btn.try_send(SpotifyAction::Play);
-                                                let _ = group_tx_btn.try_send(group::GroupCmd::PlayPause {
-                                                    action: "play".into(),
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
-                                led::ButtonAction::VoiceTrigger => {
-                                    info!("Button: voice trigger (push-to-talk)");
-                                    let _ = wyoming_tx_btn.try_send(voice::VoiceSubsystemCmd::Trigger);
-                                }
-                                led::ButtonAction::MicToggle => {
-                                    let current = mic_muted.load(std::sync::atomic::Ordering::Acquire);
-                                    let toggled = !current;
-                                    mic_muted.store(toggled, std::sync::atomic::Ordering::Release);
-                                    info!("Button: mic mute = {}", toggled);
-                                    let _ = audio_tx_btn
-                                        .try_send(audio::subsystem::AudioCmd::SetMicMute(toggled));
-                                }
-                                led::ButtonAction::WifiSetup => {
-                                    info!("Button: WiFi setup requested");
-                                    let _ = network_cmd_tx_btn.try_send(network::NetworkCmd::EnterApMode);
-                                }
-                                led::ButtonAction::BluetoothToggle => {
-                                    info!("Button: BT pairing not available on this hardware");
-                                }
+                        led::ButtonAction::VoiceTrigger => {
+                            info!("Button: voice trigger (push-to-talk)");
+                            top.press();
+                        }
+                        led::ButtonAction::MicToggle => {
+                            let muted = mic_mute_btn.toggle();
+                            info!("Button: mic mute = {}", muted);
+                        }
+                        led::ButtonAction::WifiSetup => {
+                            info!("Button: WiFi setup requested");
+                            let _ = network_cmd_tx_btn.try_send(network::NetworkCmd::EnterApMode);
+                        }
+                        led::ButtonAction::BluetoothToggle => {
+                            info!("Button: Bluetooth");
+                            let pairing = encore_common::protocol::BtAction::TogglePairing;
+                            if bt_cmd_tx_btn.try_send(pairing).is_err() {
+                                info!("Button: Bluetooth is switched off or busy");
                             }
                         }
                     }
@@ -1056,184 +769,77 @@ async fn main() -> anyhow::Result<()> {
             let led_tx_clone = led_tx.clone();
             let ws_tx_route = ws_tx.clone();
             let group_tx = group_cmd_tx.clone();
-            let wyoming_tx = voice_sub_cmd_tx.clone();
             let debug_modes = mgr.debug_modes();
+            let restarts = mgr.restarts();
             tokio::spawn(async move {
+                use encore_common::config::EncoreConfigFile;
                 use encore_common::protocol::{ClientMsg, EncoreConfig, ServerMsg};
-                let config_path = std::path::Path::new("/lsync/encore/config.toml");
+                use tokio::sync::broadcast;
 
                 // Helper: load config and broadcast ConfigLoaded
-                let broadcast_config = |tx: &tokio::sync::broadcast::Sender<String>| {
-                    let cfg_file = encore_common::config::EncoreConfigFile::load(config_path)
-                        .unwrap_or_default();
-                    let mut proto = EncoreConfig::from_file(&cfg_file);
-                    // /ws has no auth: never let a WiFi/AP/MQTT password or VPN
-                    // key leave the device in this broadcast. to_file_merge
-                    // preserves the stored value on the next save, so this
-                    // can't clobber anything.
-                    proto.redact_secrets();
-                    let (has_key, fp) = esphome::noise::psk_status(std::path::Path::new(
-                        esphome::noise::DEFAULT_KEY_PATH,
-                    ));
-                    proto.esphome_has_key = has_key;
-                    proto.esphome_key_fingerprint = fp;
-                    let msg = ServerMsg::ConfigLoaded(Box::new(proto));
-                    if let Ok(json) = serde_json::to_string(&msg) {
+                let send_config = |config: &EncoreConfigFile, tx: &broadcast::Sender<String>| {
+                    if let Ok(json) = serde_json::to_string(&EncoreConfig::for_pages(config)) {
                         let _ = tx.send(json);
                     }
                 };
+                let broadcast_config =
+                    |tx: &broadcast::Sender<String>| send_config(&settings.read(), tx);
+                // The pages save all settings at once. Without the latest ones, they would undo what
+                // was changed elsewhere.
+                let ws_tx_saved = ws_tx_route.clone();
+                settings.on_change(move |config| send_config(config, &ws_tx_saved));
 
                 while let Some(msg) = client_rx.recv().await {
                     match msg {
-                        ClientMsg::SetMasterVolume(level) => {
-                            // Route through LED subsystem: updates volume, shows arc, forwards to audio
-                            if let Some(ref tx) = led_tx_clone {
-                                let _ = tx.try_send(led::LedCmd::SetVolume(level));
-                            } else {
-                                // No LED subsystem — send directly to audio
-                                let _ =
-                                    audio_tx.try_send(audio::subsystem::AudioCmd::SetVolume(level));
-                            }
-                            // Notify group for volume sync
-                            let _ = group_tx.try_send(group::GroupCmd::SetVolume(level));
-                        }
-                        ClientMsg::SetVolume { source, level } => {
-                            // Per-source volume — controls the source's internal volume,
-                            // NOT the hardware DAC. Master volume (SetMasterVolume) controls DAC.
-                            match source {
-                                encore_common::protocol::SourceId::Spotify => {
-                                    let _ = spotify_cmd_tx.try_send(
-                                        encore_common::protocol::SpotifyAction::SetVolume { level },
-                                    );
-                                }
-                                encore_common::protocol::SourceId::Sendspin => {
-                                    let _ =
-                                        sendspin_cmd_tx.try_send(sendspin::SendspinCmd::Control(
-                                            encore_common::protocol::SendspinAction::SetVolume {
-                                                level,
-                                            },
-                                        ));
-                                }
-                                _ => {
-                                    // BT/Wyoming/System: no per-source volume yet
-                                    info!(
-                                        "ClientMsg: SetVolume({:?}, {}) — not implemented",
-                                        source, level
-                                    );
-                                }
-                            }
+                        ClientMsg::SetMasterVolume(level) | ClientMsg::SetGroupVolume(level) => {
+                            volume.set(level)
                         }
                         ClientMsg::SetLed(anim) => {
                             if let Some(ref tx) = led_tx_clone {
                                 let _ = tx.try_send(led::LedCmd::Animate(anim));
                             }
                         }
+                        // keep: see `can_be_saved`. An older app would reset the settings.
+                        ClientMsg::SaveConfig(config) if !config.can_be_saved() => {
+                            warn!(
+                                "ClientMsg: settings refused, the app or page is from another \
+                                 version. Nothing has changed."
+                            );
+                            broadcast_config(&ws_tx_route);
+                        }
                         ClientMsg::SaveConfig(config) => {
                             let vol_step = config.volume_ring_step;
                             let device_name = config.device_name.clone();
-                            let spotify_enabled = config.spotify_enabled;
-                            let existing =
-                                encore_common::config::EncoreConfigFile::load(config_path)
-                                    .unwrap_or_default();
-                            let old_spotify_enabled = existing.spotify.enabled;
-                            let old_mesh_enabled = existing.bluetooth.mesh_enabled;
-                            let old_sendspin = existing.sendspin.clone();
-                            let mesh_enabled = config.bluetooth_mesh_enabled;
-                            let cfg = config.to_file_merge(&existing);
-                            if let Err(e) = cfg.save(config_path) {
+                            let saved = settings.replace(|file| *file = config.to_file_merge(file));
+                            if let Err(e) = saved {
                                 warn!("ClientMsg: config save failed: {}", e);
                             } else {
+                                web::host::HOST_NAMES
+                                    .set_extra(&settings.read().network.allowed_hosts);
                                 info!("ClientMsg: config saved");
-                                broadcast_config(&ws_tx_route);
                                 if let Some(ref tx) = led_tx_clone {
                                     let _ = tx.try_send(led::LedCmd::SetVolStep(vol_step));
                                 }
-                                // Notify network and Sendspin subsystems if device name changed
-                                let _ = sendspin_cmd_tx.try_send(
-                                    sendspin::SendspinCmd::SetDeviceName(device_name.clone()),
-                                );
-                                let _ = network_cmd_tx.try_send(
-                                    network::NetworkCmd::SetDeviceName(device_name.clone()),
-                                );
-                                // Apply Sendspin config changes live (enable/disable, port, unpaired, delay)
-                                if cfg.sendspin != old_sendspin {
-                                    let _ = sendspin_cmd_tx.try_send(
-                                        sendspin::SendspinCmd::UpdateConfig {
-                                            enabled: cfg.sendspin.enabled,
-                                            port: cfg.sendspin.port,
-                                            unpaired_access: cfg.sendspin.unpaired_access,
-                                            output_delay_ms: cfg.sendspin.output_delay_ms,
-                                        },
-                                    );
-                                    let _ = network_cmd_tx.try_send(
-                                        network::NetworkCmd::SetSendspinService {
-                                            advertise: cfg.sendspin.enabled,
-                                            name: device_name,
-                                            port: cfg.sendspin.port,
-                                        },
-                                    );
-                                }
-                                // Live-update voice satellite settings + mDNS advertisement
-                                let _ =
-                                    wyoming_tx.try_send(voice::VoiceSubsystemCmd::UpdateConfig(
-                                        voice_runtime_config_from_file(&cfg),
-                                    ));
-                                let _ =
-                                    network_cmd_tx.try_send(network::NetworkCmd::SetVoiceService(
-                                        voice_mdns_spec_for_config(&cfg),
-                                    ));
-                                // Notify Spotify subsystem if enabled state changed
-                                if spotify_enabled != old_spotify_enabled {
-                                    let _ = spotify_cmd_tx.try_send(
-                                        encore_common::protocol::SpotifyAction::SetEnabled {
-                                            enabled: spotify_enabled,
-                                        },
-                                    );
-                                }
-                                // Apply a BT mesh-mode change live (the group
-                                // re-broadcasts to BT), so it takes effect without
-                                // a reboot.
-                                if mesh_enabled != old_mesh_enabled {
-                                    let _ = group_tx
-                                        .try_send(group::GroupCmd::SetMeshEnabled(mesh_enabled));
-                                }
+                                // Notify network subsystem if device name changed
+                                let _ = network_cmd_tx
+                                    .try_send(network::NetworkCmd::SetDeviceName(device_name));
                             }
                         }
                         ClientMsg::RequestConfig => {
                             broadcast_config(&ws_tx_route);
                         }
-                        ClientMsg::SpotifyControl(action) => {
-                            info!("ClientMsg: SpotifyControl({:?})", action);
-                            let _ = spotify_cmd_tx.try_send(action);
-                        }
-                        ClientMsg::SendspinControl(action) => {
-                            tracing::debug!("ClientMsg: SendspinControl({:?})", action);
-                            if let encore_common::protocol::SendspinAction::SetEnabled { enabled } =
-                                action
-                            {
-                                let cur =
-                                    encore_common::config::EncoreConfigFile::load(config_path)
-                                        .unwrap_or_default();
-                                let _ = network_cmd_tx.try_send(
-                                    network::NetworkCmd::SetSendspinService {
-                                        advertise: enabled,
-                                        name: cur.device.name,
-                                        port: cur.sendspin.port,
-                                    },
-                                );
-                            }
-                            let _ =
-                                sendspin_cmd_tx.try_send(sendspin::SendspinCmd::Control(action));
+                        ClientMsg::Order { service, order } => {
+                            desk.order(service.as_deref(), order, Asker::Person);
                         }
                         ClientMsg::BluetoothControl(action) => {
                             info!("ClientMsg: BluetoothControl({:?})", action);
                             let _ = bt_cmd_tx.try_send(action);
                         }
                         ClientMsg::RestartSubsystem(name) => {
-                            warn!(
-                                "ClientMsg: RestartSubsystem({}) — requires subsystem restart API",
-                                name
-                            );
+                            info!("ClientMsg: RestartSubsystem({name})");
+                            if !restarts.ask(&name) {
+                                warn!("{name} can't be restarted by itself");
+                            }
                         }
                         ClientMsg::SetWifi(creds) => {
                             info!("ClientMsg: SetWifi(ssid={})", creds.ssid);
@@ -1296,8 +902,7 @@ async fn main() -> anyhow::Result<()> {
                                 audio_tx.try_send(audio::subsystem::AudioCmd::SetDspVolume(level));
                         }
                         ClientMsg::SetMicMute(muted) => {
-                            let _ =
-                                audio_tx.try_send(audio::subsystem::AudioCmd::SetMicMute(muted));
+                            mic_mute.set(muted);
                         }
                         // Hardware explorer: DAC register read (async with oneshot reply)
                         ClientMsg::DacRegRead { page, reg } => {
@@ -1441,19 +1046,13 @@ async fn main() -> anyhow::Result<()> {
                             let _ = group_tx.try_send(group::GroupCmd::SetEnabled(enabled));
                         }
                         ClientMsg::SetGroupChannel(ch) => {
-                            let channel = match ch.as_str() {
-                                "left" => group::wire::ChannelAssignment::Left,
-                                "right" => group::wire::ChannelAssignment::Right,
-                                _ => group::wire::ChannelAssignment::Stereo,
-                            };
+                            let channel = group::wire::ChannelAssignment::from_name(&ch);
                             let _ = group_tx.try_send(group::GroupCmd::SetChannel(channel));
                         }
                         ClientMsg::SetGroupName(name) => {
                             let _ = group_tx.try_send(group::GroupCmd::SetGroupName(name));
                         }
-                        ClientMsg::SetGroupVolume(vol) => {
-                            let _ = group_tx.try_send(group::GroupCmd::SetVolume(vol));
-                        }
+
                         ClientMsg::SetPartyMode(enabled) => {
                             let _ = group_tx.try_send(group::GroupCmd::SetPartyMode(enabled));
                         }
@@ -1461,16 +1060,10 @@ async fn main() -> anyhow::Result<()> {
                             let _ = group_tx.try_send(group::GroupCmd::RequestStatus);
                         }
                         ClientMsg::StartMicTest => {
-                            let _ = audio_tx.try_send(audio::subsystem::AudioCmd::StartMicTest);
+                            let _ = level_test_tx.try_send(true);
                         }
                         ClientMsg::StopMicTest => {
-                            let _ = audio_tx.try_send(audio::subsystem::AudioCmd::StopMicTest);
-                        }
-                        ClientMsg::VoiceTrigger => {
-                            let _ = wyoming_tx.try_send(voice::VoiceSubsystemCmd::Trigger);
-                        }
-                        ClientMsg::RequestVoiceStatus => {
-                            let _ = wyoming_tx.try_send(voice::VoiceSubsystemCmd::RequestStatus);
+                            let _ = level_test_tx.try_send(false);
                         }
                     }
                 }
@@ -1481,7 +1074,7 @@ async fn main() -> anyhow::Result<()> {
 
         // Keep channel senders alive + wait for shutdown
         // (audio_cmd_tx must stay alive or audio subsystem's cmd_rx closes)
-        let _keep = (audio_cmd_tx, led_tx, group_cmd_tx, voice_sub_cmd_tx);
+        let _keep = (audio_cmd_tx, led_tx, group_cmd_tx);
         shutdown_rx.recv().await.ok();
         mgr.shutdown().await;
 
@@ -1497,70 +1090,6 @@ async fn main() -> anyhow::Result<()> {
         mgr.shutdown().await;
         info!("Encore stopped");
         Ok(())
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn voice_runtime_config_from_file(
-    cfg: &encore_common::config::EncoreConfigFile,
-) -> voice::VoiceRuntimeConfig {
-    let wyoming_port = cfg
-        .wyoming
-        .server_port
-        .filter(|&p| p > 0)
-        .unwrap_or(wyoming::DEFAULT_PORT);
-    let esphome_port = if cfg.voice.esphome_port == 0 {
-        esphome::DEFAULT_PORT
-    } else {
-        cfg.voice.esphome_port
-    };
-    voice::VoiceRuntimeConfig {
-        enabled: cfg.voice.enabled,
-        protocol: cfg.voice.normalized_protocol().to_string(),
-        device_name: cfg.device.name.clone(),
-        wyoming_port,
-        esphome_port,
-        allowed_ip: cfg.voice.allowed_client(),
-        led_style: voice::audio::normalize_led_style(&cfg.voice.led_style),
-        local_vad: cfg.voice.local_vad,
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn voice_mdns_spec_for_config(
-    cfg: &encore_common::config::EncoreConfigFile,
-) -> network::VoiceMdnsSpec {
-    if !cfg.voice.enabled {
-        return network::VoiceMdnsSpec::Disabled;
-    }
-    if cfg.voice.normalized_protocol() == "wyoming" {
-        if cfg.voice.allowed_client().is_some() {
-            let port = cfg
-                .wyoming
-                .server_port
-                .filter(|&p| p > 0)
-                .unwrap_or(wyoming::DEFAULT_PORT);
-            network::VoiceMdnsSpec::Wyoming {
-                name: cfg.device.name.clone(),
-                port,
-            }
-        } else {
-            network::VoiceMdnsSpec::Disabled
-        }
-    } else if esphome::noise::load_psk(std::path::Path::new(esphome::noise::DEFAULT_KEY_PATH))
-        .is_some()
-    {
-        let port = if cfg.voice.esphome_port == 0 {
-            esphome::DEFAULT_PORT
-        } else {
-            cfg.voice.esphome_port
-        };
-        network::VoiceMdnsSpec::Esphome {
-            friendly_name: cfg.device.name.clone(),
-            port,
-        }
-    } else {
-        network::VoiceMdnsSpec::Disabled
     }
 }
 
@@ -1587,18 +1116,36 @@ fn rand_u48() -> u64 {
     (a << 16) | b
 }
 
-/// Compute RMS and peak levels from 16kHz mono S16 samples.
+/// Shows a service on the network under `kind`, with `details` that go with its name.
+///
+/// Only the latest counts, and it waits until the network has room for it. Otherwise the speaker could
+/// stay on the network after the service was switched off.
 #[cfg(target_os = "linux")]
-fn mic_compute_levels(samples: &[i16]) -> (f32, f32) {
-    let n = samples.len().max(1) as f64;
-    let scale = 1.0 / 32768.0;
-    let (mut sum_sq, mut peak) = (0.0_f64, 0.0_f64);
-    for &s in samples {
-        let v = s as f64 * scale;
-        sum_sq += v * v;
-        peak = peak.max(v.abs());
-    }
-    ((sum_sq / n).sqrt() as f32, peak as f32)
+fn announcer(
+    network: &tokio::sync::mpsc::Sender<network::NetworkCmd>,
+    kind: &'static str,
+    details: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
+) -> plugin::sign::Announce {
+    let (latest, mut news) = tokio::sync::watch::channel(None);
+    let network = network.clone();
+    tokio::spawn(async move {
+        while news.changed().await.is_ok() {
+            let service = news.borrow_and_update().clone();
+            let announce = network::NetworkCmd::Announce(kind, service);
+            if network.send(announce).await.is_err() {
+                break;
+            }
+        }
+    });
+    std::sync::Arc::new(move |shown: Option<(&str, u16)>| {
+        let service = shown.map(|(name, port)| network::mdns::MdnsService {
+            service_type: kind.into(),
+            instance_name: name.into(),
+            port,
+            txt: details(name),
+        });
+        latest.send_replace(service);
+    })
 }
 
 /// Load the dashboard's MQTT settings, with a fallback for older [mqtt] files.
@@ -1606,6 +1153,14 @@ fn mic_compute_levels(samples: &[i16]) -> (f32, f32) {
 fn load_ha_config() -> Option<(String, Option<u16>, Option<String>, Option<String>)> {
     let content = std::fs::read_to_string("/lsync/encore/config.toml").ok()?;
     parse_ha_config(&content)
+}
+
+/// The speaker's own name on the MQTT broker, if one is set.
+#[cfg(target_os = "linux")]
+fn load_ha_speaker_id() -> Option<String> {
+    let path = std::path::Path::new("/lsync/encore/config.toml");
+    let config = encore_common::config::EncoreConfigFile::load(path).ok()?;
+    config.homeassistant.speaker_id
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1618,8 +1173,10 @@ fn parse_ha_config(content: &str) -> Option<(String, Option<u16>, Option<String>
             return Some((
                 settings.mqtt_host.filter(|host| !host.trim().is_empty())?,
                 settings.mqtt_port,
-                settings.mqtt_user,
-                settings.mqtt_password,
+                settings.mqtt_user.filter(|user| !user.is_empty()),
+                settings
+                    .mqtt_password
+                    .filter(|password| !password.is_empty()),
             ));
         }
         if settings.mqtt_host.is_some() {
@@ -1645,47 +1202,9 @@ fn parse_ha_config(content: &str) -> Option<(String, Option<u16>, Option<String>
     Some((host, port, user, password))
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveMusicSource {
-    None,
-    Spotify,
-    Sendspin,
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PlayPauseTarget {
-    Sendspin,
-    SpotifyAndGroup,
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn select_play_pause_target(
-    sendspin_playing: bool,
-    spotify_active: bool,
-    sendspin_connected: bool,
-    spotify_enabled: bool,
-    last_playing: ActiveMusicSource,
-) -> PlayPauseTarget {
-    if sendspin_playing {
-        PlayPauseTarget::Sendspin
-    } else if spotify_active {
-        PlayPauseTarget::SpotifyAndGroup
-    } else if last_playing == ActiveMusicSource::Sendspin && sendspin_connected {
-        PlayPauseTarget::Sendspin
-    } else if last_playing == ActiveMusicSource::Spotify {
-        PlayPauseTarget::SpotifyAndGroup
-    } else if !spotify_enabled && sendspin_connected {
-        PlayPauseTarget::Sendspin
-    } else {
-        PlayPauseTarget::SpotifyAndGroup
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{parse_ha_config, select_play_pause_target, ActiveMusicSource, PlayPauseTarget};
+    use super::parse_ha_config;
 
     #[test]
     fn uses_dashboard_mqtt_settings_after_save() {
@@ -1708,6 +1227,21 @@ mod tests {
 
         content.push_str("\n[mqtt]\nhost = \"legacy.example\"\n");
         assert_eq!(parse_ha_config(&content).unwrap().0, "broker.example");
+    }
+
+    #[test]
+    fn an_empty_mqtt_login_counts_as_none() {
+        let content = r#"
+[homeassistant]
+enabled = true
+mqtt_host = "broker.example"
+mqtt_user = ""
+mqtt_password = ""
+"#;
+        assert_eq!(
+            parse_ha_config(content),
+            Some(("broker.example".into(), None, None, None))
+        );
     }
 
     #[test]
@@ -1735,38 +1269,6 @@ host = "legacy.example"
         assert_eq!(
             parse_ha_config(content),
             Some(("legacy.example".into(), None, None, None))
-        );
-    }
-
-    #[test]
-    fn play_pause_target_follows_active_or_last_source() {
-        assert_eq!(
-            select_play_pause_target(true, true, true, true, ActiveMusicSource::Spotify),
-            PlayPauseTarget::Sendspin
-        );
-        assert_eq!(
-            select_play_pause_target(false, true, true, true, ActiveMusicSource::Sendspin),
-            PlayPauseTarget::SpotifyAndGroup
-        );
-        assert_eq!(
-            select_play_pause_target(false, false, true, true, ActiveMusicSource::Sendspin),
-            PlayPauseTarget::Sendspin
-        );
-        assert_eq!(
-            select_play_pause_target(false, false, false, true, ActiveMusicSource::Sendspin),
-            PlayPauseTarget::SpotifyAndGroup
-        );
-        assert_eq!(
-            select_play_pause_target(false, false, true, true, ActiveMusicSource::Spotify),
-            PlayPauseTarget::SpotifyAndGroup
-        );
-        assert_eq!(
-            select_play_pause_target(false, false, true, false, ActiveMusicSource::None),
-            PlayPauseTarget::Sendspin
-        );
-        assert_eq!(
-            select_play_pause_target(false, false, true, true, ActiveMusicSource::None),
-            PlayPauseTarget::SpotifyAndGroup
         );
     }
 }

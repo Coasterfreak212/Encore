@@ -9,6 +9,7 @@ End-to-end instructions for building custom Harman Kardon Invoke firmware from s
 - **Rust nightly** — version pinned in `encore/rust-toolchain.toml`
 - **cargo-zigbuild** — ARM cross-compilation
 - **wasm-pack** — compiles the WASM dashboard
+- **Python 3** — packs the libraries for Spotify's player
 - **USB-A to USB Mini-B cable** for initial flashing
 
 ### WSL Setup
@@ -25,12 +26,12 @@ wsl.exe -- bash -c "..."
 
 ### Install Build Dependencies (on Windows)
 
-Only needed for firmware packaging (SquashFS tools):
+Only needed for firmware packaging:
 
 ```bash
 wsl.exe -d Ubuntu -u root -- bash -c "
 apt-get update
-apt-get install -y squashfs-tools python3
+apt-get install -y squashfs-tools python3 curl unzip openssl
 "
 ```
 
@@ -72,11 +73,16 @@ make encore
 
 This builds both the WASM web dashboard and the ARM binary:
 1. `wasm-pack` compiles `encore-wasm` to WebAssembly
-2. `cargo-zigbuild` cross-compiles `encore-firmware` for `armv7-unknown-linux-musleabihf`
+2. `build_spotify_runtime.py` packs the libraries that [Spotify's player](spotify.md) needs. The
+   first time, it fetches five Debian packages and checks them against pinned checksums.
+   `fetch_spotify_logos.py` gets [Spotify's logo](spotify.md#the-logo) for the dashboard.
+   `SKIP_SPOTIFY=1 make encore` leaves both out, and Spotify with them
+3. `cargo-zigbuild` cross-compiles `encore-firmware` for `armv7-unknown-linux-musleabihf`
 
 The binary is statically linked against musl libc — no shared library dependencies on the device.
 
-Output: `build/encore` (stripped, statically linked)
+Output: `build/encore` (stripped, statically linked), and `build/usb_ssh`, a small program for
+[SSH over the USB cable](usb-access.md) that becomes part of the firmware image
 
 ## Step 2b: Build Desktop/Mobile App (Optional)
 
@@ -123,7 +129,7 @@ make firmware
 This runs in WSL and:
 1. Extracts the stock rootfs from 83_IMAGE
 2. Removes Cortana, Microsoft services, and bloat (~45MB stripped)
-3. Copies the rootfs overlay (Encore binary, init scripts, web UI)
+3. Copies the rootfs overlay (init scripts, USB modules) and the programs from `build/`
 4. Builds a new SquashFS (must fit in 84.8MB NAND partition)
 5. Packages it into 83_IMAGE with correct CRC32
 
@@ -168,17 +174,21 @@ make encore
 
 Then deploy `build/encore` to the device by either:
 
-1. **Web UI** (recommended): upload the binary in the dashboard's Update tab. It is staged
-   as `/lsync/encore/encore_next` and promoted on the next boot.
+1. **Web UI** (recommended): upload the binary under **Settings > System > Firmware update** in the
+   dashboard. It is staged as `/lsync/encore/encore_next` and promoted on the next boot.
 2. **SSH**: stage it manually, then reboot:
    ```bash
    cat build/encore | ssh root@<device-ip> 'cat > /run/encore_next'
-   ssh root@<device-ip> 'cp /run/encore_next /lsync/encore/encore_next && sync && reboot'
+   ssh root@<device-ip> 'cp /run/encore_next /lsync/encore/encore_next && sync' \
+     && curl -k -X POST https://<device-ip>/api/reboot
    ```
+   Don't use `reboot` over SSH. It can leave the speaker
+   [without sound and light](hardware.md#dont-cut-off-a-transfer).
    (Upload to `/run` first; writing directly into `/lsync` over SSH can silently truncate.)
 
-The supervisor promotes a staged binary only after it runs stably, and falls back to the
-previous binary if it crashes at boot, so a bad build costs you one reboot, not a reflash.
+The boot script puts a staged binary in place at the next start. If it crashes within five minutes,
+the supervisor sets it aside and runs the Encore binary from the last full firmware image, so a bad
+build costs you one reboot, not a reflash.
 
 **Do not `kill` the running Encore process to restart it.** A dirty kill leaves WiFi, the
 DSP, and the watchdog in undefined states and can require a USB reflash. Always deploy via
@@ -189,6 +199,11 @@ staging + reboot and let the supervisor manage the process.
 ```bash
 make test
 ```
+
+On Linux, `make test-spotify` also tries out the sandbox for Spotify's player, with a stand-in
+for the player. It needs root and asks for it through `sudo`. `make test-sendspin` plays to two
+pretend speakers with the library that Music Assistant is built on, and checks that they are in time.
+`make test-ssh` (Linux, root) tests the SSH password with real mounts.
 
 ### Verify No Credential Leaks
 
@@ -228,9 +243,9 @@ For values only you know are private, such as your own WiFi name, put one patter
 
 Edit files under `rootfs/`. The build script copies the entire overlay tree onto the stock rootfs:
 
-- `rootfs/usr/bin/` — Encore binary, helper scripts
-- `rootfs/etc/init.d/` — Boot-time init scripts (S00, S01, S02)
-- `rootfs/sbin/` — System scripts (WiFi, AP, mount_partition, supervisor)
+- `rootfs/usr/bin/` — `i2c_mute` and the stub for `run-podium.sh`. The build adds `encore` and `usb_ssh`
+- `rootfs/etc/init.d/` — `S01firewall`, which `auto_wifi_firewall.sh` runs, and two more scripts (see [architecture.md](architecture.md#boot-sequence))
+- `rootfs/sbin/` — System scripts (WiFi, AP, mount_partition, supervisor, SSH password, USB)
 
 ### Boot Sequence
 
@@ -265,6 +280,5 @@ The MTU is fixed at 400 bytes in the gadget configuration so each frame is a sin
 
 ## Important Rules
 
-1. **Never use `mksquashfs -all-root`** — it destroys file ownership and breaks boot
-2. **Always extract rootfs as root** in WSL to preserve UIDs/GIDs
-3. **The rootfs must fit in 84.8MB** — the NAND partition maximum
+1. **The rootfs must fit in 84.8MB** — the NAND partition maximum. The build stops if it doesn't.
+2. **Everything in the image belongs to root.** The build script passes `-all-root` to `mksquashfs` on purpose, so it doesn't matter which user runs the build.

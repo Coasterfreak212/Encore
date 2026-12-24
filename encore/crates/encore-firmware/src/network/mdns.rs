@@ -38,7 +38,7 @@ pub struct MdnsDiscovery {
 }
 
 /// A DNS-SD service to advertise via mDNS.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MdnsService {
     /// e.g. `"_spotify-connect._tcp"`
     pub service_type: String,
@@ -113,7 +113,11 @@ impl MdnsResponder {
                                 if pkt.len() >= 12 && pkt[2] & 0x80 != 0 {
                                     // Response packet (QR=1) — parse for group discovery
                                     if let Some(ref tx) = discovery_tx {
-                                        if let Some(discovery) = handle_response(pkt, &our_peer_id) {
+                                        // Soloist could make up a speaker from here. Real ones
+                                        // speak for themselves.
+                                        let found = handle_response(pkt, &our_peer_id)
+                                            .filter(|_| !crate::spotify::room::is_here(src.ip()));
+                                        if let Some(discovery) = found {
                                             let _ = tx.try_send(discovery);
                                         }
                                     }

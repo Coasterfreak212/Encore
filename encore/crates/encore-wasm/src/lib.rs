@@ -1,20 +1,28 @@
 //! Encore web dashboard — WASM single-page application.
 //!
 //! Renders a real-time dashboard for the Harman Kardon Invoke speaker: system
-//! telemetry, Spotify player, audio controls (EQ/DRC), LED ring,
+//! telemetry, a player for every service, audio controls (EQ/DRC), LED ring,
 //! network configuration, and Bluetooth management. Communicates
 //! with the firmware via JSON WebSocket.
 
+mod api;
 mod app;
 mod boot;
 pub mod brand;
 mod components;
+mod demo;
 mod dom;
 mod graphics;
 mod haptic;
+mod link;
 mod pages;
 mod panels;
+mod press;
 mod router;
+mod saving;
+mod services;
+mod silence;
+mod ssh;
 mod state;
 mod style;
 mod theme;

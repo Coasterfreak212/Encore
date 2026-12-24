@@ -9,78 +9,7 @@
 use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::config::EncoreConfigFile;
-
-/// Identifies an audio source in the mixer
-#[derive(
-    Archive,
-    Serialize,
-    Deserialize,
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    serde::Serialize,
-    serde::Deserialize,
-)]
-pub enum SourceId {
-    Spotify,
-    Bluetooth,
-    Wyoming,
-    System,
-    Sendspin,
-}
-
-/// Spotify playback actions
-#[derive(Archive, Serialize, Deserialize, Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind")]
-pub enum SpotifyAction {
-    Play,
-    Pause,
-    Next,
-    Previous,
-    SetVolume { level: u8 },
-    Seek { position_ms: u32 },
-    Shuffle { enabled: bool },
-    Repeat { enabled: bool },
-    RepeatTrack { enabled: bool },
-    SetEnabled { enabled: bool },
-}
-
-/// Sendspin (Music Assistant) playback and configuration actions
-#[derive(Archive, Serialize, Deserialize, Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind")]
-pub enum SendspinAction {
-    Play,
-    Pause,
-    Stop,
-    Next,
-    Previous,
-    SetVolume {
-        level: u8,
-    },
-    SetMute {
-        muted: bool,
-    },
-    Shuffle {
-        enabled: bool,
-    },
-    /// Repeat mode: "off", "one", or "all".
-    Repeat {
-        mode: String,
-    },
-    Seek {
-        position_ms: u32,
-    },
-    SetEnabled {
-        enabled: bool,
-    },
-    SetOutputDelay {
-        delay_ms: u16,
-    },
-    /// Ask the firmware to broadcast its current SendspinStatus immediately.
-    RequestStatus,
-}
+use crate::service::{Order, Playing, Service};
 
 /// Bluetooth control actions
 #[derive(Archive, Serialize, Deserialize, Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -100,14 +29,11 @@ pub enum BtAction {
     Forget {
         addr: String,
     },
+    /// What the Bluetooth button does: wait for a new phone, or stop waiting.
+    TogglePairing,
     /// Change the Bluetooth name this speaker advertises ("visible as").
     SetName {
         name: String,
-    },
-    /// AVRCP transport control to the connected source: "play", "pause",
-    /// "next", "prev", or "stop".
-    Transport {
-        key: String,
     },
     /// Ask the speaker to (re)broadcast its current BtStatus now, so a freshly
     /// opened dashboard fills in immediately instead of waiting for the next tick.
@@ -153,19 +79,19 @@ pub enum LedAnimation {
     },
     BootSurge,
     SafeMode,
-    /// Cortana listening halo (electric cyan/azure breathing ring + pulsing center).
-    CortanaListening,
-    /// Cortana thinking orbital dual-arc spin (cobalt/cyan arcs + pulsing core).
-    CortanaThinking,
-    /// Cortana voice-reactive speaking bloom (`level` 0..=100 from live TTS envelope).
-    CortanaSpeaking {
-        level: u8,
-    },
-    /// Cortana error double-pulse (warm coral/violet flash).
-    CortanaError,
     Custom {
         frames: Vec<LedFrame>,
     },
+    /// The classic ring, while the assistant listens (electric cyan/azure breathing ring + pulsing center).
+    ClassicListening,
+    /// The same, while it thinks: orbital dual-arc spin (cobalt/cyan arcs + pulsing core).
+    ClassicThinking,
+    /// The same, while it speaks: a bloom that follows the voice (`level` 0..=100 from live TTS envelope).
+    ClassicSpeaking {
+        level: u8,
+    },
+    /// The same, if something went wrong: double pulse (warm coral/violet flash).
+    ClassicError,
 }
 
 /// Biquad filter shape for parametric EQ
@@ -392,92 +318,6 @@ pub struct WifiCredentials {
     pub password: String,
 }
 
-/// Track information from Spotify
-#[derive(Archive, Serialize, Deserialize, Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct TrackInfo {
-    pub title: String,
-    pub artist: String,
-    pub album: String,
-    pub duration_ms: u32,
-    pub position_ms: u32,
-    #[serde(default)]
-    pub cover_url: String,
-    #[serde(default)]
-    pub uri: String,
-    #[serde(default)]
-    pub is_explicit: bool,
-}
-
-/// Spotify playback state (broadcast on every state change + 1Hz position updates)
-#[derive(Archive, Serialize, Deserialize, Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct SpotifyStatus {
-    pub is_playing: bool,
-    pub shuffle: bool,
-    pub repeat_context: bool,
-    pub repeat_track: bool,
-    pub volume: u16,
-    pub position_ms: u32,
-    pub duration_ms: u32,
-    pub track: Option<TrackInfo>,
-    #[serde(default)]
-    pub connected_user: Option<String>,
-}
-
-/// Sendspin (Music Assistant) live player, metadata, and sync status.
-#[derive(
-    Archive,
-    Serialize,
-    Deserialize,
-    Debug,
-    Clone,
-    Default,
-    PartialEq,
-    serde::Serialize,
-    serde::Deserialize,
-)]
-pub struct SendspinStatus {
-    pub enabled: bool,
-    pub connected: bool,
-    #[serde(default)]
-    pub server_name: String,
-    #[serde(default)]
-    pub group_name: String,
-    pub is_playing: bool,
-    pub muted: bool,
-    pub volume: u8,
-    #[serde(default)]
-    pub output_delay_ms: u16,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub artist: String,
-    #[serde(default)]
-    pub album: String,
-    #[serde(default)]
-    pub artwork_url: String,
-    #[serde(default)]
-    pub position_ms: u32,
-    #[serde(default)]
-    pub duration_ms: u32,
-    /// Playback speed multiplier * 1000 (1000 = 1.0x, 0 = paused).
-    #[serde(default)]
-    pub playback_speed: i32,
-    /// Repeat mode: "off", "one", or "all".
-    #[serde(default)]
-    pub repeat: String,
-    #[serde(default)]
-    pub shuffle: bool,
-    #[serde(default)]
-    pub supported_commands: Vec<String>,
-    #[serde(default)]
-    pub clock_synced: bool,
-    #[serde(default)]
-    pub clock_offset_us: i64,
-    /// Human-readable active audio format (e.g. "PCM 48 kHz · 24-bit · Stereo").
-    #[serde(default)]
-    pub format: String,
-}
-
 /// Bluetooth event
 #[derive(Archive, Serialize, Deserialize, Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind")]
@@ -551,57 +391,18 @@ pub struct BtStatus {
     /// servo holds this near its target. 0 when idle.
     #[serde(default)]
     pub latency_ms: u16,
-}
-
-/// Now-playing metadata pulled from the source over AVRCP (Controller role).
-/// Empty strings where the source didn't supply a field; an all-empty track
-/// means "nothing playing / cleared".
-#[derive(
-    Archive,
-    Serialize,
-    Deserialize,
-    Debug,
-    Clone,
-    Default,
-    PartialEq,
-    serde::Serialize,
-    serde::Deserialize,
-)]
-pub struct BtTrack {
+    /// Whether new phones can pair. At other times they can't see the speaker.
     #[serde(default)]
-    pub title: String,
+    pub is_open: bool,
+    /// How many more seconds the speaker waits for a new phone. 0 if it doesn't.
     #[serde(default)]
-    pub artist: String,
+    pub waits_for: u16,
+    /// Another speaker of the group takes new phones.
     #[serde(default)]
-    pub album: String,
-}
-
-impl BtTrack {
-    /// True when there's no usable metadata (used to hide the now-playing card).
-    pub fn is_empty(&self) -> bool {
-        self.title.is_empty() && self.artist.is_empty() && self.album.is_empty()
-    }
-}
-
-/// Playback position/duration for the connected source, in milliseconds.
-/// `duration_ms == 0` means unknown (live stream or source didn't report) —
-/// the dashboard then shows elapsed time without a total or bar.
-#[derive(
-    Archive,
-    Serialize,
-    Deserialize,
-    Debug,
-    Clone,
-    Default,
-    PartialEq,
-    serde::Serialize,
-    serde::Deserialize,
-)]
-pub struct BtPlayStatus {
+    pub pairs_elsewhere: bool,
+    /// What went wrong when somebody last paired or forgot a phone. May be empty.
     #[serde(default)]
-    pub position_ms: u32,
-    #[serde(default)]
-    pub duration_ms: u32,
+    pub problem: String,
 }
 
 /// Network state
@@ -628,6 +429,9 @@ pub enum NetworkState {
         clients: u8,
         #[serde(default)]
         ap_frequency_mhz: u32,
+        /// The password isn't the usual one. It is a secret, so the pages don't get it.
+        #[serde(default)]
+        ap_has_own_password: bool,
     },
     ConnectedWithAp {
         ssid: String,
@@ -640,6 +444,9 @@ pub enum NetworkState {
         ap_clients: u8,
         #[serde(default)]
         ap_frequency_mhz: u32,
+        /// The password isn't the usual one. It is a secret, so the pages don't get it.
+        #[serde(default)]
+        ap_has_own_password: bool,
     },
 }
 
@@ -744,15 +551,18 @@ pub struct GroupStatus {
 pub enum ServerMsg {
     SystemStatus(SystemSnapshot),
     SubsystemStatus(SubsystemSnapshot),
-    TrackChanged(TrackInfo),
     BluetoothEvent(BtEvent),
     BluetoothStatus(BtStatus),
-    /// AVRCP now-playing metadata for the connected source.
-    BluetoothTrack(BtTrack),
-    /// AVRCP playback position/duration for the connected source.
-    BluetoothPlayStatus(BtPlayStatus),
+    /// Everything there is, sent when a dashboard connects and when a setting changes.
+    Services(Vec<Service>),
+    /// What one of the services is doing.
+    Playing {
+        service: String,
+        playing: Box<Playing>,
+    },
+    /// The service that the button on the speaker belongs to: whatever plays, or played last.
+    InFront(String),
     VolumeChanged {
-        source: SourceId,
         level: u8,
     },
     NetworkChanged(NetworkState),
@@ -766,7 +576,6 @@ pub enum ServerMsg {
         left_peak: f32,
         right_peak: f32,
     },
-    SpotifyStatus(SpotifyStatus),
     EqState(EqState),
     DrcState(DrcState),
     DspInfo(DspInfo),
@@ -800,6 +609,9 @@ pub enum ServerMsg {
         safe_mode: bool,
         #[serde(default)]
         boot_source: String,
+        /// The chips for the sound and the lights don't answer.
+        #[serde(default)]
+        chips_stuck: bool,
     },
     AudioPowerState {
         state: String,
@@ -810,55 +622,19 @@ pub enum ServerMsg {
         left_peak: f32,
         right_peak: f32,
     },
-    SendspinStatus(SendspinStatus),
-    /// Live Wyoming voice satellite status (connection, phase, transcript).
-    VoiceStatus(VoiceStatus),
-}
-
-/// Live Wyoming voice satellite status broadcast to dashboards.
-#[derive(
-    Archive,
-    Serialize,
-    Deserialize,
-    Debug,
-    Clone,
-    Default,
-    PartialEq,
-    Eq,
-    serde::Serialize,
-    serde::Deserialize,
-)]
-pub struct VoiceStatus {
-    #[serde(default = "default_voice_protocol")]
-    pub protocol: String,
-    pub enabled: bool,
-    pub connected: bool,
-    /// Current pipeline phase: `"idle"`, `"listening"`, `"thinking"`, `"speaking"`, `"error"`, `"timer"`, `"disabled"`.
-    pub state: String,
-    pub port: u16,
-    pub wake_word: String,
-    pub last_transcript: String,
-    pub led_style: String,
-    pub local_vad: bool,
-    #[serde(default)]
-    pub esphome_has_key: bool,
-    #[serde(default)]
-    pub esphome_key_fingerprint: String,
-    #[serde(default)]
-    pub status_detail: String,
 }
 
 /// Dashboard -> Firmware messages
 #[derive(Archive, Serialize, Deserialize, Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", content = "data")]
 pub enum ClientMsg {
-    SetVolume {
-        source: SourceId,
-        level: u8,
-    },
     SetMasterVolume(u8),
-    SpotifyControl(SpotifyAction),
-    SendspinControl(SendspinAction),
+    /// For one service, or for the one in front.
+    Order {
+        #[serde(default)]
+        service: Option<String>,
+        order: Order,
+    },
     BluetoothControl(BtAction),
     SetLed(LedAnimation),
     SetWifi(WifiCredentials),
@@ -929,34 +705,15 @@ pub enum ClientMsg {
     // Mic test
     StartMicTest,
     StopMicTest,
-    // Voice / Wyoming controls
-    VoiceTrigger,
-    RequestVoiceStatus,
-}
-
-fn default_voice_led_style() -> String {
-    "stock".to_string()
-}
-
-fn default_voice_protocol() -> String {
-    "esphome".to_string()
-}
-
-fn default_esphome_port() -> u16 {
-    6053
-}
-
-fn default_sendspin_port() -> u16 {
-    8928
 }
 
 /// Full config mirror for dashboard editor
 #[derive(Archive, Serialize, Deserialize, Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EncoreConfig {
+    /// See [`EncoreConfig::FORMAT`]. Pages and apps from before it leave it out.
+    #[serde(default)]
+    pub format: u8,
     pub device_name: String,
-    pub master_volume: u8,
-    pub spotify_volume: u8,
-    pub bluetooth_volume: u8,
     pub tts_duck_percent: u8,
     pub volume_ring_step: u8,
     /// Loudness cap: the loudest permitted DAC digital-volume register (lower =
@@ -965,54 +722,18 @@ pub struct EncoreConfig {
     /// value can only ever make the speaker quieter than that floor, never louder.
     #[serde(default = "crate::config::default_max_volume_reg")]
     pub max_volume_reg: u8,
-    pub spotify_enabled: bool,
-    pub spotify_bitrate: String,
-    pub spotify_gapless: bool,
-    pub spotify_normalisation: bool,
-    pub spotify_normalisation_type: String,
-    pub spotify_normalisation_pregain_db: f32,
-    #[serde(default)]
-    pub sendspin_enabled: bool,
-    #[serde(default = "default_sendspin_port")]
-    pub sendspin_port: u16,
-    #[serde(default)]
-    pub sendspin_unpaired_access: bool,
-    #[serde(default)]
-    pub sendspin_output_delay_ms: u16,
-    pub bluetooth_enabled: bool,
-    pub bluetooth_discoverable: bool,
-    pub bluetooth_mesh_enabled: bool,
     pub homeassistant_enabled: bool,
     pub mqtt_host: Option<String>,
     pub mqtt_port: Option<u16>,
     pub mqtt_user: Option<String>,
     pub mqtt_password: Option<String>,
-    pub wyoming_enabled: bool,
-    pub wyoming_host: Option<String>,
-    pub wyoming_port: Option<u16>,
-    #[serde(default = "default_voice_led_style")]
-    pub wyoming_led_style: String,
-    #[serde(default)]
-    pub wyoming_local_vad: bool,
-    #[serde(default)]
-    pub voice_enabled: bool,
-    #[serde(default = "default_voice_protocol")]
-    pub voice_protocol: String,
-    #[serde(default = "default_esphome_port")]
-    pub esphome_port: u16,
-    #[serde(default)]
-    pub voice_allowed_ip: Option<String>,
-    /// Runtime-only status: whether `/lsync/encore/esphome_key` holds a valid 32-byte PSK.
-    #[serde(default)]
-    pub esphome_has_key: bool,
-    /// Runtime-only status: non-secret 8-char hex fingerprint of the configured Noise PSK.
-    #[serde(default)]
-    pub esphome_key_fingerprint: String,
     pub wifi_ssid: Option<String>,
     pub wifi_password: Option<String>,
-    pub ap_keep_alive: bool,
     pub ap_ssid: Option<String>,
     pub ap_password: Option<String>,
+    /// `None` from a dashboard that doesn't know the setting: keep what is stored.
+    #[serde(default)]
+    pub allowed_hosts: Option<Vec<String>>,
     pub vpn_enabled: bool,
     pub vpn_private_key: Option<String>,
     pub vpn_address: Option<String>,
@@ -1021,66 +742,61 @@ pub struct EncoreConfig {
     pub vpn_peer_endpoint: Option<String>,
     pub vpn_peer_allowed_ips: Option<String>,
     pub vpn_persistent_keepalive: u16,
-    pub group_enabled: bool,
-    pub group_name: String,
-    pub group_channel: String,
     #[serde(default)]
     pub group_peers: Vec<String>,
-    pub debug_mode: String,
 }
 
 impl Default for EncoreConfig {
     /// Matches EncoreConfigFile::default() — the canonical source of truth.
     fn default() -> Self {
-        Self::from_file(&crate::config::EncoreConfigFile::default())
+        Self {
+            // Dashboards use this before the config has arrived. Saving it must not
+            // clear the stored names.
+            allowed_hosts: None,
+            ..Self::from_file(&crate::config::EncoreConfigFile::default())
+        }
     }
 }
 
 impl EncoreConfig {
+    /// Goes up whenever a field is removed or a new one has no default. An app from before
+    /// that can't read the settings any more, and it doesn't say so.
+    pub const FORMAT: u8 = 4;
+
+    /// Whether these settings come from a page or app that could read the speaker's own.
+    ///
+    /// The others start from factory settings when somebody changes one of them. Saving that
+    /// would cost the owner everything else.
+    pub fn can_be_saved(&self) -> bool {
+        self.format == Self::FORMAT
+    }
+
+    /// The settings as every page gets them. /ws has no login, so passwords and keys stay on the
+    /// speaker. `to_file_merge` keeps the stored ones when a page saves.
+    pub fn for_pages(cfg: &EncoreConfigFile) -> ServerMsg {
+        let mut config = Self::from_file(cfg);
+        config.redact_secrets();
+        ServerMsg::ConfigLoaded(Box::new(config))
+    }
+
     /// Convert from EncoreConfigFile to protocol EncoreConfig
     pub fn from_file(cfg: &EncoreConfigFile) -> Self {
         Self {
+            format: Self::FORMAT,
             device_name: cfg.device.name.clone(),
-            master_volume: cfg.audio.master_volume,
-            spotify_volume: cfg.audio.spotify_volume,
-            bluetooth_volume: cfg.audio.bluetooth_volume,
             tts_duck_percent: cfg.audio.tts_duck_percent,
             volume_ring_step: cfg.audio.volume_ring_step,
             max_volume_reg: cfg.audio.max_volume_reg,
-            spotify_enabled: cfg.spotify.enabled,
-            spotify_bitrate: cfg.spotify.bitrate.clone(),
-            spotify_gapless: cfg.spotify.gapless,
-            spotify_normalisation: cfg.spotify.normalisation,
-            spotify_normalisation_type: cfg.spotify.normalisation_type.clone(),
-            spotify_normalisation_pregain_db: cfg.spotify.normalisation_pregain_db,
-            sendspin_enabled: cfg.sendspin.enabled,
-            sendspin_port: cfg.sendspin.port,
-            sendspin_unpaired_access: cfg.sendspin.unpaired_access,
-            sendspin_output_delay_ms: cfg.sendspin.output_delay_ms,
-            bluetooth_enabled: cfg.bluetooth.enabled,
-            bluetooth_discoverable: cfg.bluetooth.discoverable,
-            bluetooth_mesh_enabled: cfg.bluetooth.mesh_enabled,
             homeassistant_enabled: cfg.homeassistant.enabled,
             mqtt_host: cfg.homeassistant.mqtt_host.clone(),
             mqtt_port: cfg.homeassistant.mqtt_port,
             mqtt_user: cfg.homeassistant.mqtt_user.clone(),
             mqtt_password: cfg.homeassistant.mqtt_password.clone(),
-            wyoming_enabled: cfg.wyoming.enabled,
-            wyoming_host: cfg.wyoming.server_host.clone(),
-            wyoming_port: cfg.wyoming.server_port,
-            wyoming_led_style: cfg.voice.led_style.clone(),
-            wyoming_local_vad: cfg.voice.local_vad,
-            voice_enabled: cfg.voice.enabled,
-            voice_protocol: cfg.voice.protocol.clone(),
-            esphome_port: cfg.voice.esphome_port,
-            voice_allowed_ip: cfg.voice.allowed_ip.clone(),
-            esphome_has_key: false,
-            esphome_key_fingerprint: String::new(),
             wifi_ssid: cfg.network.wifi_ssid.clone(),
             wifi_password: cfg.network.wifi_password.clone(),
-            ap_keep_alive: cfg.network.ap_keep_alive,
             ap_ssid: cfg.network.ap_ssid.clone(),
             ap_password: cfg.network.ap_password.clone(),
+            allowed_hosts: Some(cfg.network.allowed_hosts.clone()),
             vpn_enabled: cfg.vpn.enabled,
             vpn_private_key: cfg.vpn.private_key.clone(),
             vpn_address: cfg.vpn.address.clone(),
@@ -1089,11 +805,7 @@ impl EncoreConfig {
             vpn_peer_endpoint: cfg.vpn.peer_endpoint.clone(),
             vpn_peer_allowed_ips: cfg.vpn.peer_allowed_ips.clone(),
             vpn_persistent_keepalive: cfg.vpn.persistent_keepalive,
-            group_enabled: cfg.group.enabled,
-            group_name: cfg.group.group_name.clone(),
-            group_channel: cfg.group.channel.clone(),
             group_peers: cfg.group.peers.clone(),
-            debug_mode: cfg.debug.default_mode.clone(),
         }
     }
 
@@ -1113,13 +825,13 @@ impl EncoreConfig {
 
     /// Convert protocol EncoreConfig back to EncoreConfigFile for saving.
     /// Merges onto an existing file config to preserve fields not exposed
-    /// in the protocol (e.g. spotify.cache_path, debug.overrides).
+    /// in the protocol (e.g. group.peer_id).
     pub fn to_file(&self) -> EncoreConfigFile {
         self.to_file_merge(&crate::config::EncoreConfigFile::default())
     }
 
     /// Merge protocol config onto an existing EncoreConfigFile, preserving
-    /// fields that the dashboard doesn't edit (cache_path, overrides).
+    /// fields that the dashboard doesn't edit (peer_id).
     pub fn to_file_merge(&self, existing: &EncoreConfigFile) -> EncoreConfigFile {
         use crate::config::*;
         EncoreConfigFile {
@@ -1127,9 +839,6 @@ impl EncoreConfig {
                 name: self.device_name.clone(),
             },
             audio: AudioConfig {
-                master_volume: self.master_volume,
-                spotify_volume: self.spotify_volume,
-                bluetooth_volume: self.bluetooth_volume,
                 tts_duck_percent: self.tts_duck_percent,
                 volume_ring_step: self.volume_ring_step,
                 // Preserve power management config (not dashboard-editable)
@@ -1143,23 +852,10 @@ impl EncoreConfig {
             },
             eq: existing.eq.clone(),
             drc: existing.drc.clone(),
-            spotify: SpotifyConfig {
-                enabled: self.spotify_enabled,
-                cache_path: existing.spotify.cache_path.clone(),
-                bitrate: self.spotify_bitrate.clone(),
-                gapless: self.spotify_gapless,
-                normalisation: self.spotify_normalisation,
-                normalisation_type: self.spotify_normalisation_type.clone(),
-                normalisation_pregain_db: self.spotify_normalisation_pregain_db,
-            },
-            bluetooth: BluetoothConfig {
-                enabled: self.bluetooth_enabled,
-                discoverable: self.bluetooth_discoverable,
-                mesh_enabled: self.bluetooth_mesh_enabled,
-                // Config-file-only tuning knob: no dashboard field, so preserve
-                // it across SaveConfig instead of resetting it.
-                latency_target_ms: existing.bluetooth.latency_target_ms,
-            },
+            // Changed one by one on the Services page, not with the rest.
+            spotify: existing.spotify.clone(),
+            bluetooth: existing.bluetooth.clone(),
+            sendspin: existing.sendspin.clone(),
             homeassistant: HomeAssistantConfig {
                 enabled: self.homeassistant_enabled,
                 mqtt_host: self.mqtt_host.clone(),
@@ -1172,28 +868,11 @@ impl EncoreConfig {
                     .mqtt_password
                     .clone()
                     .or_else(|| existing.homeassistant.mqtt_password.clone()),
+                // Config-file-only: no dashboard field, so keep it.
+                speaker_id: existing.homeassistant.speaker_id.clone(),
             },
-            wyoming: {
-                let voice_protocol = if self.voice_protocol.eq_ignore_ascii_case("wyoming") {
-                    "wyoming".to_string()
-                } else {
-                    "esphome".to_string()
-                };
-                let voice_allowed_ip = self
-                    .voice_allowed_ip
-                    .clone()
-                    .or_else(|| existing.voice.allowed_ip.clone())
-                    .map(|ip| ip.trim().to_string())
-                    .filter(|ip| !ip.is_empty());
-                WyomingConfig {
-                    enabled: self.voice_enabled && voice_protocol == "wyoming",
-                    server_host: self.wyoming_host.clone(),
-                    server_port: self.wyoming_port,
-                    allowed_ip: voice_allowed_ip,
-                    led_style: self.wyoming_led_style.clone(),
-                    local_vad: self.wyoming_local_vad,
-                }
-            },
+            voice_section: existing.voice_section.clone(),
+            wyoming: None,
             network: NetworkConfig {
                 // Preserve existing WiFi credentials if the config panel sends None.
                 // The scan-list WiFi connect path only sends SetWifi (not SaveConfig),
@@ -1207,13 +886,16 @@ impl EncoreConfig {
                     .wifi_password
                     .clone()
                     .or_else(|| existing.network.wifi_password.clone()),
-                ap_keep_alive: self.ap_keep_alive,
                 ap_ssid: self.ap_ssid.clone(),
                 // Preserve on None, same reason as wifi_password/mqtt_password.
                 ap_password: self
                     .ap_password
                     .clone()
                     .or_else(|| existing.network.ap_password.clone()),
+                allowed_hosts: self
+                    .allowed_hosts
+                    .clone()
+                    .unwrap_or_else(|| existing.network.allowed_hosts.clone()),
             },
             vpn: VpnConfig {
                 enabled: self.vpn_enabled,
@@ -1232,55 +914,13 @@ impl EncoreConfig {
                 peer_allowed_ips: self.vpn_peer_allowed_ips.clone(),
                 persistent_keepalive: self.vpn_persistent_keepalive,
             },
+            // The rest is changed one by one on the Groups page.
             group: GroupConfig {
-                enabled: self.group_enabled,
-                group_name: self.group_name.clone(),
-                channel: self.group_channel.clone(),
-                peer_id: existing.group.peer_id.clone(),
                 peers: self.group_peers.clone(),
-                party_mode: existing.group.party_mode,
-            },
-            debug: DebugConfig {
-                default_mode: self.debug_mode.clone(),
-                overrides: existing.debug.overrides.clone(),
+                ..existing.group.clone()
             },
             // Sense is not dashboard-editable; preserve whatever is on disk.
             sense: existing.sense.clone(),
-            sendspin: SendspinConfig {
-                enabled: self.sendspin_enabled,
-                port: if self.sendspin_port == 0 {
-                    default_sendspin_port()
-                } else {
-                    self.sendspin_port
-                },
-                unpaired_access: self.sendspin_unpaired_access,
-                output_delay_ms: self.sendspin_output_delay_ms.min(5000),
-            },
-            voice: {
-                let voice_protocol = if self.voice_protocol.eq_ignore_ascii_case("wyoming") {
-                    "wyoming".to_string()
-                } else {
-                    "esphome".to_string()
-                };
-                let voice_allowed_ip = self
-                    .voice_allowed_ip
-                    .clone()
-                    .or_else(|| existing.voice.allowed_ip.clone())
-                    .map(|ip| ip.trim().to_string())
-                    .filter(|ip| !ip.is_empty());
-                VoiceConfig {
-                    enabled: self.voice_enabled,
-                    protocol: voice_protocol,
-                    esphome_port: if self.esphome_port == 0 {
-                        default_esphome_port()
-                    } else {
-                        self.esphome_port
-                    },
-                    allowed_ip: voice_allowed_ip,
-                    led_style: self.wyoming_led_style.clone(),
-                    local_vad: self.wyoming_local_vad,
-                }
-            },
         }
     }
 }
@@ -1303,6 +943,9 @@ pub struct SubsystemSnapshot {
     pub debug_mode: DebugMode,
     pub restart_count: u8,
     pub msg_count: u64,
+    /// Whether [`ClientMsg::RestartSubsystem`] works for it.
+    #[serde(default)]
+    pub can_restart: bool,
     pub uptime_secs: u64,
 }
 
@@ -1373,6 +1016,7 @@ pub struct WifiNetwork {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::{Control, Setting, Track};
 
     /// Helper macro: rkyv round-trip serialize then deserialize
     macro_rules! rkyv_rt {
@@ -1389,22 +1033,6 @@ mod tests {
             let rt: $ty = serde_json::from_str(&json).unwrap();
             rt
         }};
-    }
-
-    #[test]
-    fn source_id_round_trip() {
-        for id in [
-            SourceId::Spotify,
-            SourceId::Bluetooth,
-            SourceId::Wyoming,
-            SourceId::System,
-            SourceId::Sendspin,
-        ] {
-            let rt: SourceId = rkyv_rt!(&id, SourceId);
-            assert_eq!(rt, id);
-            let jrt: SourceId = json_rt!(&id, SourceId);
-            assert_eq!(jrt, id);
-        }
     }
 
     #[test]
@@ -1431,25 +1059,6 @@ mod tests {
             assert_eq!(rt, mode);
             let jrt: DebugMode = json_rt!(&mode, DebugMode);
             assert_eq!(jrt, mode);
-        }
-    }
-
-    #[test]
-    fn spotify_action_json_round_trip() {
-        let actions = vec![
-            SpotifyAction::Play,
-            SpotifyAction::Pause,
-            SpotifyAction::Next,
-            SpotifyAction::Previous,
-            SpotifyAction::SetVolume { level: 75 },
-            SpotifyAction::Seek { position_ms: 30000 },
-            SpotifyAction::Shuffle { enabled: true },
-            SpotifyAction::Repeat { enabled: true },
-            SpotifyAction::RepeatTrack { enabled: false },
-        ];
-        for action in &actions {
-            let _: SpotifyAction = rkyv_rt!(action, SpotifyAction);
-            let _: SpotifyAction = json_rt!(action, SpotifyAction);
         }
     }
 
@@ -1526,91 +1135,6 @@ mod tests {
     }
 
     #[test]
-    fn track_info_round_trip() {
-        let track = TrackInfo {
-            title: "Bohemian Rhapsody".into(),
-            artist: "Queen".into(),
-            album: "A Night at the Opera".into(),
-            duration_ms: 354000,
-            position_ms: 120000,
-            cover_url: "https://i.scdn.co/image/abc123".into(),
-            uri: "spotify:track:abc123".into(),
-            is_explicit: true,
-        };
-        let rt: TrackInfo = rkyv_rt!(&track, TrackInfo);
-        assert_eq!(rt.title, "Bohemian Rhapsody");
-        assert_eq!(rt.artist, "Queen");
-        assert_eq!(rt.duration_ms, 354000);
-        assert_eq!(rt.cover_url, "https://i.scdn.co/image/abc123");
-        assert_eq!(rt.uri, "spotify:track:abc123");
-        assert!(rt.is_explicit);
-        let jrt: TrackInfo = json_rt!(&track, TrackInfo);
-        assert_eq!(jrt.title, "Bohemian Rhapsody");
-        assert_eq!(jrt.artist, "Queen");
-        assert_eq!(jrt.duration_ms, 354000);
-        assert_eq!(jrt.cover_url, "https://i.scdn.co/image/abc123");
-        assert!(jrt.is_explicit);
-    }
-
-    #[test]
-    fn spotify_status_round_trip() {
-        let status = SpotifyStatus {
-            is_playing: true,
-            shuffle: true,
-            repeat_context: false,
-            repeat_track: true,
-            volume: 32768,
-            position_ms: 45000,
-            duration_ms: 210000,
-            track: Some(TrackInfo {
-                title: "Test Track".into(),
-                artist: "Test Artist".into(),
-                album: "Test Album".into(),
-                duration_ms: 210000,
-                position_ms: 45000,
-                cover_url: "https://example.com/cover.jpg".into(),
-                uri: "spotify:track:xyz".into(),
-                is_explicit: false,
-            }),
-            connected_user: Some("testuser".into()),
-        };
-        let rt: SpotifyStatus = rkyv_rt!(&status, SpotifyStatus);
-        assert!(rt.is_playing);
-        assert!(rt.shuffle);
-        assert!(!rt.repeat_context);
-        assert!(rt.repeat_track);
-        assert_eq!(rt.volume, 32768);
-        assert_eq!(rt.position_ms, 45000);
-        assert!(rt.track.is_some());
-        assert_eq!(rt.connected_user.as_deref(), Some("testuser"));
-        let jrt: SpotifyStatus = json_rt!(&status, SpotifyStatus);
-        assert!(jrt.is_playing);
-        assert!(jrt.shuffle);
-        assert_eq!(jrt.volume, 32768);
-        assert_eq!(jrt.track.as_ref().unwrap().title, "Test Track");
-        assert_eq!(jrt.connected_user.as_deref(), Some("testuser"));
-
-        // Also test with no track
-        let empty = SpotifyStatus {
-            is_playing: false,
-            shuffle: false,
-            repeat_context: false,
-            repeat_track: false,
-            volume: 0,
-            position_ms: 0,
-            duration_ms: 0,
-            track: None,
-            connected_user: None,
-        };
-        let rt2: SpotifyStatus = rkyv_rt!(&empty, SpotifyStatus);
-        assert!(!rt2.is_playing);
-        assert!(rt2.track.is_none());
-        assert!(rt2.connected_user.is_none());
-        let jrt2: SpotifyStatus = json_rt!(&empty, SpotifyStatus);
-        assert!(jrt2.track.is_none());
-    }
-
-    #[test]
     fn network_state_json_round_trip() {
         let states = vec![
             NetworkState::Disconnected,
@@ -1628,6 +1152,7 @@ mod tests {
                 ssid: "HK-Invoke".into(),
                 clients: 2,
                 ap_frequency_mhz: 2437,
+                ap_has_own_password: true,
             },
             NetworkState::ConnectedWithAp {
                 ssid: "MyWifi".into(),
@@ -1638,6 +1163,7 @@ mod tests {
                 ap_ssid: "HK-Invoke".into(),
                 ap_clients: 1,
                 ap_frequency_mhz: 2437,
+                ap_has_own_password: true,
             },
         ];
         for state in &states {
@@ -1693,20 +1219,7 @@ mod tests {
                 net_interfaces: vec![],
                 process_count: 42,
             }),
-            ServerMsg::VolumeChanged {
-                source: SourceId::Spotify,
-                level: 80,
-            },
-            ServerMsg::TrackChanged(TrackInfo {
-                title: "Test".into(),
-                artist: "Artist".into(),
-                album: "Album".into(),
-                duration_ms: 180000,
-                position_ms: 0,
-                cover_url: String::new(),
-                uri: String::new(),
-                is_explicit: false,
-            }),
+            ServerMsg::VolumeChanged { level: 80 },
             ServerMsg::NetworkChanged(NetworkState::Disconnected),
             ServerMsg::LedStateChanged(LedAnimation::Off),
             ServerMsg::SubsystemStatus(SubsystemSnapshot {
@@ -1715,6 +1228,7 @@ mod tests {
                 debug_mode: DebugMode::Production,
                 restart_count: 0,
                 msg_count: 10,
+                can_restart: true,
                 uptime_secs: 500,
             }),
             ServerMsg::CrashReport(CrashSummary {
@@ -1725,26 +1239,28 @@ mod tests {
                 restart_count: 1,
             }),
             ServerMsg::ConfigLoaded(Box::default()),
-            ServerMsg::SpotifyStatus(SpotifyStatus {
-                is_playing: true,
-                shuffle: false,
-                repeat_context: true,
-                repeat_track: false,
-                volume: 40000,
-                position_ms: 60000,
-                duration_ms: 240000,
-                track: Some(TrackInfo {
-                    title: "Song".into(),
-                    artist: "Band".into(),
-                    album: "LP".into(),
-                    duration_ms: 240000,
-                    position_ms: 60000,
-                    cover_url: String::new(),
-                    uri: "spotify:track:test".into(),
-                    is_explicit: false,
+            ServerMsg::Services(vec![Service {
+                id: "spotify".into(),
+                settings: vec![Setting {
+                    key: "loudness".into(),
+                    name: "Even out loudness".into(),
+                    hint: String::new(),
+                    control: Control::Choice {
+                        value: "auto".into(),
+                        options: vec![],
+                    },
+                }],
+                ..Default::default()
+            }]),
+            ServerMsg::Playing {
+                service: "spotify".into(),
+                playing: Box::new(Playing {
+                    is_playing: true,
+                    track: Some(Track::default()),
+                    ..Default::default()
                 }),
-                connected_user: Some("user123".into()),
-            }),
+            },
+            ServerMsg::InFront("spotify".into()),
             ServerMsg::EqState(EqState::default()),
             ServerMsg::DrcState(DrcState::default()),
             ServerMsg::DspInfo(DspInfo {
@@ -1785,10 +1301,12 @@ mod tests {
             ServerMsg::BootMode {
                 safe_mode: true,
                 boot_source: "rootfs".into(),
+                chips_stuck: false,
             },
             ServerMsg::BootMode {
                 safe_mode: false,
                 boot_source: "next".into(),
+                chips_stuck: true,
             },
             ServerMsg::AudioPowerState {
                 state: "active".into(),
@@ -1819,12 +1337,11 @@ mod tests {
     #[test]
     fn client_msg_json_round_trip() {
         let msgs: Vec<ClientMsg> = vec![
-            ClientMsg::SetVolume {
-                source: SourceId::Bluetooth,
-                level: 50,
-            },
             ClientMsg::SetMasterVolume(75),
-            ClientMsg::SpotifyControl(SpotifyAction::Play),
+            ClientMsg::Order {
+                service: Some("spotify".into()),
+                order: Order::Play,
+            },
             ClientMsg::BluetoothControl(BtAction::StartDiscovery),
             ClientMsg::SetLed(LedAnimation::Solid { r: 255, g: 0, b: 0 }),
             ClientMsg::SetWifi(WifiCredentials {
@@ -1896,6 +1413,7 @@ mod tests {
             debug_mode: DebugMode::Production,
             restart_count: 0,
             msg_count: 42,
+            can_restart: true,
             uptime_secs: 1200,
         };
         let rt: SubsystemSnapshot = rkyv_rt!(&snap, SubsystemSnapshot);
@@ -1916,25 +1434,11 @@ mod tests {
         // EncoreConfig::default() must match from_file() for consistency
         assert_eq!(cfg.device_name, from_file.device_name);
         assert_eq!(cfg.device_name, "Encore");
-        assert_eq!(cfg.spotify_enabled, from_file.spotify_enabled);
-        assert!(cfg.spotify_enabled);
-        assert_eq!(cfg.spotify_bitrate, "320");
-        assert!(cfg.spotify_gapless);
-        assert!(!cfg.spotify_normalisation);
-        assert_eq!(cfg.spotify_normalisation_type, "auto");
-        assert_eq!(cfg.spotify_normalisation_pregain_db, 0.0);
-        assert!(cfg.bluetooth_enabled);
-        assert!(cfg.bluetooth_discoverable);
-        assert_eq!(cfg.master_volume, 70);
-        assert!(cfg.ap_keep_alive);
-        assert_eq!(cfg.debug_mode, "production");
         // Round-trip through rkyv and JSON
         let rt: EncoreConfig = rkyv_rt!(&cfg, EncoreConfig);
         assert_eq!(rt.device_name, "Encore");
-        assert!(rt.spotify_enabled);
         let jrt: EncoreConfig = json_rt!(&cfg, EncoreConfig);
         assert_eq!(jrt.device_name, "Encore");
-        assert!(jrt.spotify_enabled);
     }
 
     #[test]
@@ -1944,9 +1448,6 @@ mod tests {
                 name: "Test".into(),
             },
             audio: crate::config::AudioConfig {
-                master_volume: 50,
-                spotify_volume: 80,
-                bluetooth_volume: 60,
                 tts_duck_percent: 40,
                 volume_ring_step: 3,
                 idle_timeout_secs: 10,
@@ -1959,14 +1460,10 @@ mod tests {
             drc: crate::config::DrcConfig::default(),
             spotify: crate::config::SpotifyConfig {
                 enabled: true,
-                bitrate: "160".into(),
-                normalisation: true,
-                normalisation_pregain_db: -2.5,
-                ..Default::default()
+                loudness: "quiet".into(),
             },
             bluetooth: crate::config::BluetoothConfig {
                 enabled: true,
-                discoverable: false,
                 mesh_enabled: false,
                 latency_target_ms: 0,
             },
@@ -1976,19 +1473,16 @@ mod tests {
                 mqtt_port: Some(1883),
                 mqtt_user: Some("user".into()),
                 mqtt_password: Some("pass".into()),
+                speaker_id: None,
             },
-            wyoming: crate::config::WyomingConfig {
+            voice_section: Some(crate::config::VoiceConfig {
                 enabled: true,
-                server_host: Some("ha.local".into()),
-                server_port: Some(10300),
-                allowed_ip: None,
-                led_style: "cortana".into(),
-                local_vad: false,
-            },
+                ..Default::default()
+            }),
+            wyoming: None,
             network: crate::config::NetworkConfig {
                 wifi_ssid: Some("MyWifi".into()),
                 wifi_password: Some("secret".into()),
-                ap_keep_alive: false,
                 ..Default::default()
             },
             vpn: crate::config::VpnConfig::default(),
@@ -1996,40 +1490,23 @@ mod tests {
                 peers: vec!["192.168.1.50".into(), "192.168.1.51".into()],
                 ..Default::default()
             },
-            debug: crate::config::DebugConfig {
-                default_mode: "trace".into(),
-                ..Default::default()
-            },
             sense: crate::config::SenseConfig::default(),
-            sendspin: crate::config::SendspinConfig::default(),
-            voice: crate::config::VoiceConfig::default(),
+            sendspin: Default::default(),
         };
 
         let proto = EncoreConfig::from_file(&file_cfg);
         assert_eq!(proto.device_name, "Test");
-        assert_eq!(proto.master_volume, 50);
-        assert!(proto.spotify_enabled);
-        assert_eq!(proto.spotify_bitrate, "160");
-        assert!(proto.spotify_normalisation);
-        assert!((proto.spotify_normalisation_pregain_db - (-2.5)).abs() < f32::EPSILON);
-        assert!(!proto.bluetooth_discoverable);
+        assert_eq!(proto.tts_duck_percent, 40);
         assert_eq!(proto.mqtt_host.as_deref(), Some("mqtt.local"));
-        assert_eq!(proto.wyoming_port, Some(10300));
-        assert!(!proto.ap_keep_alive);
         assert_eq!(proto.group_peers, vec!["192.168.1.50", "192.168.1.51"]);
 
         let back = proto.to_file();
         assert_eq!(back.device.name, "Test");
-        assert_eq!(back.audio.master_volume, 50);
+        assert_eq!(back.audio.tts_duck_percent, 40);
         assert!(back.spotify.enabled);
-        assert_eq!(back.spotify.bitrate, "160");
-        assert!(back.spotify.normalisation);
-        assert!((back.spotify.normalisation_pregain_db - (-2.5)).abs() < f32::EPSILON);
-        assert!(!back.bluetooth.discoverable);
         assert_eq!(back.homeassistant.mqtt_host.as_deref(), Some("mqtt.local"));
-        assert_eq!(back.wyoming.server_port, Some(10300));
-        assert!(!back.network.ap_keep_alive);
-        assert_eq!(back.debug.default_mode, "trace");
+        // Not on that page, so it stays as it is.
+        assert_eq!(proto.to_file_merge(&file_cfg).voice(), file_cfg.voice());
         assert_eq!(back.group.peers, vec!["192.168.1.50", "192.168.1.51"]);
     }
 
@@ -2452,6 +1929,23 @@ mod tests {
     }
 
     #[test]
+    fn allowed_hosts_survive_a_dashboard_that_does_not_know_them() {
+        let mut existing = EncoreConfigFile::default();
+        existing.network.allowed_hosts = vec!["speaker.example.com".into()];
+        let mut json = serde_json::to_value(EncoreConfig::from_file(&existing)).unwrap();
+        json.as_object_mut().unwrap().remove("allowed_hosts");
+        let mut proto: EncoreConfig = serde_json::from_value(json).unwrap();
+        let kept = proto.to_file_merge(&existing).network.allowed_hosts;
+        assert_eq!(kept, ["speaker.example.com"]);
+        let kept = EncoreConfig::default().to_file_merge(&existing).network;
+        assert_eq!(kept.allowed_hosts, ["speaker.example.com"]);
+
+        proto.allowed_hosts = Some(Vec::new());
+        let cleared = proto.to_file_merge(&existing).network.allowed_hosts;
+        assert!(cleared.is_empty());
+    }
+
+    #[test]
     fn to_file_merge_preserves_all_secrets_when_none() {
         use crate::config::*;
         // On-file config carries every kind of secret this device stores.
@@ -2562,17 +2056,16 @@ mod tests {
                 dsp_power_gate: true,
                 ..Default::default()
             },
-            spotify: SpotifyConfig {
-                cache_path: Some("/lsync/spotify-cache".into()),
-                ..Default::default()
-            },
             group: GroupConfig {
                 peer_id: Some("uuid-abc-123".into()),
                 party_mode: true,
+                enabled: true,
+                group_name: "Upstairs".into(),
+                channel: "left".into(),
                 ..Default::default()
             },
-            debug: DebugConfig {
-                overrides: [("audio".to_string(), "trace".to_string())].into(),
+            homeassistant: HomeAssistantConfig {
+                speaker_id: Some("kitchen".into()),
                 ..Default::default()
             },
             ..Default::default()
@@ -2585,19 +2078,14 @@ mod tests {
         assert_eq!(merged.audio.idle_timeout_secs, 17);
         assert_eq!(merged.audio.standby_timeout_secs, 123);
         assert!(merged.audio.dsp_power_gate);
-        // Spotify cache_path is not in the protocol, so it must be preserved.
-        assert_eq!(
-            merged.spotify.cache_path.as_deref(),
-            Some("/lsync/spotify-cache")
-        );
         // Group peer_id and party_mode are preserved from existing.
         assert_eq!(merged.group.peer_id.as_deref(), Some("uuid-abc-123"));
-        assert!(merged.group.party_mode);
-        // Debug overrides are preserved from existing.
-        assert_eq!(
-            merged.debug.overrides.get("audio").map(|s| s.as_str()),
-            Some("trace")
-        );
+        assert!(merged.group.party_mode && merged.group.enabled);
+        // A page that hasn't heard of a new name must not bring the old one back.
+        assert_eq!(merged.group.group_name, "Upstairs");
+        assert_eq!(merged.group.channel, "left");
+        // Losing the speaker ID would rename every entity in Home Assistant.
+        assert_eq!(merged.homeassistant.speaker_id.as_deref(), Some("kitchen"));
     }
 
     #[test]
@@ -2625,6 +2113,21 @@ mod tests {
     }
 
     #[test]
+    fn settings_from_an_older_app_are_not_saved() {
+        let ours = EncoreConfig::from_file(&EncoreConfigFile::default());
+        assert!(ours.can_be_saved());
+
+        // What an app from before the format sends, with a field that is gone by now. It has
+        // to stay readable, or nobody finds out why nothing was saved.
+        let mut json = serde_json::to_value(&ours).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        fields.remove("format");
+        fields.insert("spotify_bitrate".into(), "320".into());
+        let older: EncoreConfig = serde_json::from_value(json).unwrap();
+        assert!(!older.can_be_saved());
+    }
+
+    #[test]
     fn every_editable_field_survives_proto_file_proto_round_trip() {
         // EncoreConfig <-> EncoreConfigFile is 40+ fields hand-wired through both
         // from_file and to_file_merge. Forgetting either side silently drops a
@@ -2633,47 +2136,21 @@ mod tests {
         // identity: merging onto EncoreConfigFile::default() means any field that
         // either function fails to carry reverts to its default and mismatches.
         let proto = EncoreConfig {
+            format: EncoreConfig::FORMAT,
             device_name: "RoundTrip-Dev".into(),
-            master_volume: 11,
-            spotify_volume: 22,
-            bluetooth_volume: 33,
             tts_duck_percent: 44,
             volume_ring_step: 5,
             max_volume_reg: 0x28,
-            spotify_enabled: false,
-            spotify_bitrate: "160".into(),
-            spotify_gapless: false,
-            spotify_normalisation: true,
-            spotify_normalisation_type: "album".into(),
-            spotify_normalisation_pregain_db: -3.5,
-            sendspin_enabled: false,
-            sendspin_port: 8999,
-            sendspin_unpaired_access: false,
-            sendspin_output_delay_ms: 120,
-            bluetooth_enabled: false,
-            bluetooth_discoverable: false,
-            bluetooth_mesh_enabled: true,
             homeassistant_enabled: true,
             mqtt_host: Some("mqtt.host".into()),
             mqtt_port: Some(1884),
             mqtt_user: Some("mqtt-user".into()),
             mqtt_password: Some("mqtt-pass".into()),
-            wyoming_enabled: true,
-            wyoming_host: Some("wyo.host".into()),
-            wyoming_port: Some(10301),
-            wyoming_led_style: "classic".into(),
-            wyoming_local_vad: false,
-            voice_enabled: true,
-            voice_protocol: "wyoming".into(),
-            esphome_port: 6054,
-            voice_allowed_ip: Some("192.168.1.10".into()),
-            esphome_has_key: false,
-            esphome_key_fingerprint: String::new(),
             wifi_ssid: Some("wifi-ssid".into()),
             wifi_password: Some("wifi-pass".into()),
-            ap_keep_alive: false,
             ap_ssid: Some("ap-ssid".into()),
             ap_password: Some("ap-pass".into()),
+            allowed_hosts: Some(vec!["speaker.example.com".into()]),
             vpn_enabled: true,
             vpn_private_key: Some("vpn-pk".into()),
             vpn_address: Some("10.9.0.2/32".into()),
@@ -2682,11 +2159,7 @@ mod tests {
             vpn_peer_endpoint: Some("vpn.host:51820".into()),
             vpn_peer_allowed_ips: Some("0.0.0.0/0".into()),
             vpn_persistent_keepalive: 31,
-            group_enabled: true,
-            group_name: "Party".into(),
-            group_channel: "left".into(),
             group_peers: vec!["peer-a".into(), "peer-b".into()],
-            debug_mode: "trace".into(),
         };
         let file = proto.to_file_merge(&crate::config::EncoreConfigFile::default());
         let proto2 = EncoreConfig::from_file(&file);
@@ -2698,78 +2171,15 @@ mod tests {
     }
 
     #[test]
-    fn older_clients_keep_the_allowed_voice_address_and_blank_clears_it() {
+    fn saving_everything_else_leaves_the_services_alone() {
         let mut existing = crate::config::EncoreConfigFile::default();
-        existing.voice.allowed_ip = Some("192.168.1.10".into());
-
-        // A client built before the field existed doesn't send it at all.
-        let mut json = serde_json::to_value(EncoreConfig::from_file(&existing)).unwrap();
-        json.as_object_mut().unwrap().remove("voice_allowed_ip");
-        let mut proto: EncoreConfig = serde_json::from_value(json).unwrap();
-        assert_eq!(
-            proto.to_file_merge(&existing).voice.allowed_ip.as_deref(),
-            Some("192.168.1.10")
-        );
-
-        proto.voice_allowed_ip = Some(String::new());
-        assert_eq!(proto.to_file_merge(&existing).voice.allowed_ip, None);
-    }
-
-    #[test]
-    fn sendspin_status_and_action_round_trip() {
-        let status = SendspinStatus {
-            enabled: true,
-            connected: true,
-            server_name: "Music Assistant".into(),
-            group_name: "Living Room".into(),
-            is_playing: true,
-            muted: false,
-            volume: 65,
-            output_delay_ms: 40,
-            title: "Time".into(),
-            artist: "Pink Floyd".into(),
-            album: "The Dark Side of the Moon".into(),
-            artwork_url: "http://ma.local:8095/imageproxy?id=1".into(),
-            position_ms: 42_000,
-            duration_ms: 413_000,
-            playback_speed: 1000,
-            repeat: "all".into(),
-            shuffle: true,
-            supported_commands: vec!["play".into(), "pause".into(), "next".into(), "seek".into()],
-            clock_synced: true,
-            clock_offset_us: -1250,
-            format: "PCM 48 kHz · 24-bit · Stereo".into(),
-        };
-        let msg = ServerMsg::SendspinStatus(status.clone());
-        let rt: ServerMsg = rkyv_rt!(&msg, ServerMsg);
-        match rt {
-            ServerMsg::SendspinStatus(s) => assert_eq!(s, status),
-            other => panic!("unexpected variant: {other:?}"),
-        }
-        let jrt: ServerMsg = json_rt!(&msg, ServerMsg);
-        match jrt {
-            ServerMsg::SendspinStatus(s) => assert_eq!(s, status),
-            other => panic!("unexpected variant: {other:?}"),
-        }
-
-        for act in [
-            SendspinAction::Play,
-            SendspinAction::Pause,
-            SendspinAction::Stop,
-            SendspinAction::Next,
-            SendspinAction::Previous,
-            SendspinAction::SetVolume { level: 55 },
-            SendspinAction::SetMute { muted: true },
-            SendspinAction::Shuffle { enabled: true },
-            SendspinAction::Repeat { mode: "one".into() },
-            SendspinAction::Seek { position_ms: 12000 },
-            SendspinAction::SetEnabled { enabled: false },
-            SendspinAction::SetOutputDelay { delay_ms: 85 },
-            SendspinAction::RequestStatus,
-        ] {
-            let cm = ClientMsg::SendspinControl(act);
-            let _rt: ClientMsg = rkyv_rt!(&cm, ClientMsg);
-            let _jrt: ClientMsg = json_rt!(&cm, ClientMsg);
-        }
+        existing.spotify.enabled = false;
+        existing.spotify.loudness = "loud".into();
+        existing.bluetooth.enabled = false;
+        existing.bluetooth.mesh_enabled = true;
+        existing.bluetooth.latency_target_ms = 90;
+        let saved = EncoreConfig::default().to_file_merge(&existing);
+        assert_eq!(saved.spotify, existing.spotify);
+        assert_eq!(saved.bluetooth, existing.bluetooth);
     }
 }

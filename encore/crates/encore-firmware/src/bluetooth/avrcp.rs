@@ -19,6 +19,8 @@
 pub use encore_common::avrcp::*;
 
 #[cfg(target_os = "linux")]
+use super::knock::{Knocks, Wants};
+#[cfg(target_os = "linux")]
 use super::l2cap;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -29,7 +31,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 #[cfg(target_os = "linux")]
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{mpsc, watch};
 #[cfg(target_os = "linux")]
 use tracing::{info, warn};
 
@@ -39,18 +41,20 @@ use tracing::{info, warn};
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub struct AvrcpHandles {
-    /// Carries master-volume percents (0..=100) set by the remote controller.
-    pub vol_tx: Option<mpsc::Sender<u8>>,
-    /// Current master volume (0..=100), read to answer volume notifications.
-    pub cur_vol: Arc<AtomicU8>,
+    /// Carries what the controller has to say. It has to wait while nobody takes
+    /// that, or a phone could fill the memory.
+    pub news: mpsc::Sender<News>,
+    /// What the speaker is set to, for the answers to the controller.
+    pub volume: watch::Receiver<u8>,
     /// Last volume percent set by the remote controller (`u8::MAX` = none),
     /// used to suppress echoing `EVENT_VOLUME_CHANGED` back for the
     /// controller's own `SetAbsoluteVolume`.
     pub last_remote_vol: Arc<AtomicU8>,
-    /// Dashboard broadcast channel for `BluetoothTrack` / `BluetoothPlayStatus`.
-    pub ws_tx: Option<broadcast::Sender<String>>,
     /// Active AVCTP socket handle, shared with the subsystem for transport keys
-    /// and local volume-change notifications.
+    /// and local volume-change notifications. It holds an `Arc<OwnedFd>` (not a
+    /// raw int) so a writer that has cloned it keeps the descriptor alive: the
+    /// session can't close it out from under an in-flight write, and the
+    /// SEQPACKET socket keeps concurrent writes atomic.
     pub session_fd: Arc<Mutex<Option<Arc<OwnedFd>>>>,
     /// Transaction label registered by the controller for `EVENT_VOLUME_CHANGED`.
     pub vol_label: Arc<AtomicU8>,
@@ -60,15 +64,32 @@ pub struct AvrcpHandles {
 
 /// Send a passthrough key (press then release) to the source on `raw_fd`.
 #[cfg(target_os = "linux")]
-pub fn send_passthrough(raw_fd: std::os::fd::RawFd, op_id: u8) {
+pub async fn send_passthrough(raw_fd: RawFd, op_id: u8) {
     let _ = l2cap::raw_write(raw_fd, &build_passthrough(6, op_id, true));
-    std::thread::sleep(Duration::from_millis(20));
+    tokio::time::sleep(Duration::from_millis(20)).await;
     let _ = l2cap::raw_write(raw_fd, &build_passthrough(7, op_id, false));
+}
+
+/// What the source has to say.
+#[cfg(target_os = "linux")]
+pub enum News {
+    Connected,
+    Disconnected,
+    /// It wants this volume, in percent.
+    Volume(u8),
+    /// It plays something else. Empty if it doesn't say what.
+    Track(TrackMeta),
+    /// Whether it plays. Its stream may stay open for a while after a pause.
+    Plays(bool),
+    Position {
+        position_ms: u32,
+        duration_ms: u32,
+    },
 }
 
 /// Spawn the passive AVCTP accept loop on L2CAP PSM 23.
 #[cfg(target_os = "linux")]
-pub fn spawn_avctp(listener: OwnedFd, handles: AvrcpHandles) {
+pub fn spawn_avctp(listener: OwnedFd, knocks: Knocks, handles: AvrcpHandles) {
     std::thread::Builder::new()
         .name("bt-avctp".into())
         .spawn(move || {
@@ -76,6 +97,7 @@ pub fn spawn_avctp(listener: OwnedFd, handles: AvrcpHandles) {
             let lfd = listener.as_raw_fd();
             loop {
                 match l2cap::l2cap_accept(lfd) {
+                    Ok((fd, addr)) if !knocks.lets_in(&fd, &addr, Wants::Remote) => {}
                     Ok((fd, addr)) => {
                         let addr_str = l2cap::bdaddr_to_string(&addr);
                         info!("AVRCP: AVCTP connection from {}", addr_str);
@@ -101,7 +123,12 @@ pub fn spawn_avctp(listener: OwnedFd, handles: AvrcpHandles) {
 /// peer's PSM 23 so volume sync and track metadata still work with sources
 /// that expect the sink to open AVRCP.
 #[cfg(target_os = "linux")]
-pub fn spawn_avctp_initiator(bdaddr: [u8; 6], delay: Duration, handles: AvrcpHandles) {
+pub fn spawn_avctp_initiator(
+    bdaddr: [u8; 6],
+    delay: Duration,
+    knocks: Knocks,
+    handles: AvrcpHandles,
+) {
     std::thread::Builder::new()
         .name("bt-avctp-init".into())
         .spawn(move || {
@@ -115,6 +142,7 @@ pub fn spawn_avctp_initiator(bdaddr: [u8; 6], delay: Duration, handles: AvrcpHan
                 addr_str, PSM_AVCTP
             );
             match l2cap::l2cap_connect(&bdaddr, PSM_AVCTP) {
+                Ok(fd) if !knocks.lets_in(&fd, &bdaddr, Wants::Remote) => {}
                 Ok(fd) => {
                     info!("AVRCP: outbound AVCTP connected to {}", addr_str);
                     run_avctp_session(fd, "outbound", &handles);
@@ -143,56 +171,24 @@ fn run_avctp_session(fd: OwnedFd, direction: &str, handles: &AvrcpHandles) {
         }
         *guard = Some(fd.clone());
     }
+    let _ = handles.news.blocking_send(News::Connected);
 
     avctp_session(fd.as_raw_fd(), handles);
 
-    *handles.session_fd.lock().unwrap() = None;
+    // Before the next session can begin, or its news could be taken for old.
+    let _ = handles.news.blocking_send(News::Disconnected);
     handles.vol_registered.store(false, Ordering::Relaxed);
     handles.last_remote_vol.store(u8::MAX, Ordering::Relaxed);
+    *handles.session_fd.lock().unwrap() = None;
     info!("AVRCP: AVCTP session ended");
-    // Clear now-playing + progress on disconnect.
-    broadcast_track(handles.ws_tx.as_ref(), &TrackMeta::default());
-    broadcast_play_status(handles.ws_tx.as_ref(), 0, 0);
-}
-
-/// Broadcast now-playing metadata to the dashboard as a `BluetoothTrack`.
-#[cfg(target_os = "linux")]
-fn broadcast_track(ws_tx: Option<&broadcast::Sender<String>>, t: &TrackMeta) {
-    let Some(ws) = ws_tx else { return };
-    let msg =
-        encore_common::protocol::ServerMsg::BluetoothTrack(encore_common::protocol::BtTrack {
-            title: t.title.clone(),
-            artist: t.artist.clone(),
-            album: t.album.clone(),
-        });
-    if let Ok(json) = serde_json::to_string(&msg) {
-        let _ = ws.send(json);
-    }
-}
-
-/// Broadcast playback position/duration to the dashboard.
-#[cfg(target_os = "linux")]
-fn broadcast_play_status(
-    ws_tx: Option<&broadcast::Sender<String>>,
-    position_ms: u32,
-    duration_ms: u32,
-) {
-    let Some(ws) = ws_tx else { return };
-    let msg = encore_common::protocol::ServerMsg::BluetoothPlayStatus(
-        encore_common::protocol::BtPlayStatus {
-            position_ms,
-            duration_ms,
-        },
-    );
-    if let Ok(json) = serde_json::to_string(&msg) {
-        let _ = ws.send(json);
-    }
 }
 
 /// Service one AVCTP session: as target, answer volume/handshake; as controller,
 /// pull now-playing metadata and follow track/playback changes.
 #[cfg(target_os = "linux")]
 fn avctp_session(raw: RawFd, handles: &AvrcpHandles) {
+    let news = &handles.news;
+
     // Kick off the controller side: register for track, playback-status, and
     // position changes, and fetch the current track + play status. Responses
     // are matched by PDU, not label, so collisions with the source are harmless.
@@ -201,8 +197,13 @@ fn avctp_session(raw: RawFd, handles: &AvrcpHandles) {
     let _ = l2cap::raw_write(raw, &build_get_play_status(3));
     let _ = l2cap::raw_write(raw, &build_register(4, EVENT_PLAYBACK_POS_CHANGED, 1));
     let _ = l2cap::raw_write(raw, &build_register(5, EVENT_PLAYBACK_STATUS_CHANGED, 0));
-    let mut last_track = TrackMeta::default();
     let mut cur_duration: u32 = 0;
+    let tell_position = |position_ms, duration_ms| {
+        let _ = news.blocking_send(News::Position {
+            position_ms,
+            duration_ms,
+        });
+    };
 
     let mut buf = [0u8; 1024];
     loop {
@@ -223,11 +224,7 @@ fn avctp_session(raw: RawFd, handles: &AvrcpHandles) {
             // Controller side: a response to one of our queries.
             match parse_ct_response(frame) {
                 CtEvent::Track(t) => {
-                    if t != last_track {
-                        info!("AVRCP: now playing: {} — {}", t.artist, t.title);
-                        broadcast_track(handles.ws_tx.as_ref(), &t);
-                        last_track = t;
-                    }
+                    let _ = news.blocking_send(News::Track(t));
                 }
                 CtEvent::TrackChanged => {
                     // Re-register (notifications are one-shot) and re-query the
@@ -245,12 +242,15 @@ fn avctp_session(raw: RawFd, handles: &AvrcpHandles) {
                     let _ = l2cap::raw_write(raw, &build_get_element_attributes(1));
                     let _ = l2cap::raw_write(raw, &build_get_play_status(3));
                 }
-                CtEvent::PlayStatus(length_ms, position_ms) => {
+                CtEvent::PlayStatus(length_ms, position_ms, plays) => {
                     cur_duration = length_ms;
-                    broadcast_play_status(handles.ws_tx.as_ref(), position_ms, length_ms);
+                    tell_position(position_ms, cur_duration);
+                    if let Some(plays) = plays {
+                        let _ = news.blocking_send(News::Plays(plays));
+                    }
                 }
                 CtEvent::Position(position_ms) => {
-                    broadcast_play_status(handles.ws_tx.as_ref(), position_ms, cur_duration);
+                    tell_position(position_ms, cur_duration);
                     // Position notifications are one-shot; re-arm for the next tick.
                     let _ =
                         l2cap::raw_write(raw, &build_register(4, EVENT_PLAYBACK_POS_CHANGED, 1));
@@ -261,14 +261,11 @@ fn avctp_session(raw: RawFd, handles: &AvrcpHandles) {
         }
 
         // Target side: a command addressed to us.
-        let cur = handles.cur_vol.load(Ordering::Relaxed);
+        let cur = *handles.volume.borrow();
         let action = handle_frame(frame, cur);
         if let Some(pct) = action.set_volume_pct {
-            handles.cur_vol.store(pct, Ordering::Relaxed);
             handles.last_remote_vol.store(pct, Ordering::Relaxed);
-            if let Some(ref tx) = handles.vol_tx {
-                let _ = tx.try_send(pct);
-            }
+            let _ = news.blocking_send(News::Volume(pct));
             info!("AVRCP: absolute volume -> {}%", pct);
         }
         if let Some(label) = action.register_vol_label {
