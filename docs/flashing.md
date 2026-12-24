@@ -109,7 +109,7 @@ fresh start, see [Factory Reset](troubleshooting.md#factory-reset).
 
 Once Encore is running you should not need the cable again.
 
-**Via the web dashboard:** open the Update tab and upload either
+**Via the web dashboard:** open **Settings > System > Firmware update** and upload either
 `build/firmware/rootfs.squashfs` (full system update) or just the Encore binary
 (`build/encore`, quicker). The speaker flashes itself and reboots.
 
@@ -117,8 +117,12 @@ Once Encore is running you should not need the cable again.
 
 ```bash
 cat build/firmware/rootfs.squashfs | ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa \
-  root@<device-ip> 'cat > /run/rootfs.squashfs && flash_image rootfs /run/rootfs.squashfs && reboot'
+  root@<device-ip> 'cat > /run/rootfs.squashfs && flash_image rootfs /run/rootfs.squashfs' \
+  && curl -k -X POST https://<device-ip>/api/reboot
 ```
+
+The speaker only restarts if flashing has worked. Don't use `reboot` over SSH for it: that can leave the
+speaker [without sound and light](hardware.md#dont-cut-off-a-transfer).
 
 The device runs Dropbear, an older SSH server, so `scp` does not work; pipe through `cat`
 as shown.
@@ -127,9 +131,40 @@ as shown.
 WiFi. Plug a USB Mini-B cable from the speaker into the PC and the speaker comes up as a
 USB network adapter at `10.55.55.1` (see the [USB access guide](usb-access.md)). Use
 the dashboard Update tab at `http://10.55.55.1/`, or run the SSH command above with
-`root@10.55.55.1` in place of `root@<device-ip>`. This is handy as a recovery path when
+`-p 2222 root@10.55.55.1` in place of `root@<device-ip>` (password `ridiculous`). This is handy as a recovery path when
 WiFi or the access point is unavailable. Note this is the running firmware's own gadget,
 which is separate from the USB boot mode used for the first flash above.
+
+### Updating from 0.1 to 0.2
+
+Use the full system update (`rootfs.squashfs`) if you can. The binary alone brings the new features, but
+not the parts that run before Encore: a password of your own for SSH, SSH over the USB cable on port
+2222, and the more reliable WiFi start. A full update also removes an Encore binary that you uploaded
+earlier, if it is older.
+
+Don't unplug the speaker until it has restarted. From 0.2 on, the front light blinks white while an
+update is being installed.
+
+Your settings stay. After the update:
+
+1. **Reload the dashboard** wherever it is open, and update the [app](app.md). A page or an app from
+   before can't save settings on the new version.
+2. **Set up Spotify again.** It plays through Spotify's own player now, which needs Premium and a free key
+   from Spotify. The Stage takes you there. See [Spotify](spotify.md).
+3. **Look through your paired devices** on the Bluetooth page and forget those you don't know. Before 0.2,
+   anyone in range could pair. To pair a new phone, press the Bluetooth button first. Phones that are
+   already paired connect as before.
+4. **Set a password for SSH** under **Settings > System > About**. Until you do, the old one that every
+   speaker had still works. After the full update and a restart, your SSH client warns once that the
+   speaker's key has changed. See [SSH access](troubleshooting.md#ssh-access).
+5. **If you use voice,** enter the IP address of your Home Assistant under **Settings > Services**. The
+   voice port stays closed without it. You can also switch to ESPHome there, which is encrypted. See [Voice Assistant](voice-assistant.md).
+
+Music Assistant is new, and off until you [switch it on](sendspin.md).
+
+Some settings are gone: the volume for each source, `bitrate` and the other old Spotify settings,
+`discoverable`, `ap_keep_alive`, `[debug]` and `sense.channels`. If they are still in your file, they are
+ignored.
 
 ## Going Back to Stock
 

@@ -97,7 +97,7 @@ below happens entirely on the SHARC at 450 MHz, with zero ARM CPU involvement:
 | Device node | `/dev/spidev0.0` |
 | Mode | 3 (CPOL=1, CPHA=1) |
 | Word size | 8 bits |
-| Upload speed | 1,000,000 Hz (firmware upload) |
+| Upload speed | 1,000,000 Hz for the first 1,536 bytes (the boot kernel), then 58,824 Hz |
 | Message speed | 58,824 Hz (runtime messaging) |
 
 ### GPIO Flow Control
@@ -139,8 +139,8 @@ CPU. The steps are kept as a reference to the vendor protocol.
 6. Brief delay (~1μs)
 7. Set GPIO 13 LOW (ARM done)
 
-**Poll interval**: 200ms between event checks. Encore uses the same interval the stock
-client did.
+**Poll interval**: the stock client checks for events every 200 ms. Encore does it once per
+second, and only if `ENCORE_DSP_EVENTS` is set.
 
 **Message retry protocol**: 3 retries per message, 3 DSP response waits,
 6 DSP-ready timeouts. If all retries exhaust, re-uploads firmware.
@@ -385,13 +385,13 @@ immutable) handles SPI slave boot automatically.
    - `0xF7EA8008 = 0x0118D249` (audio clock — enables DSP clocking)
    - `0xF7E80404 = 0x00000F28` (AVIO pin mux — SPI upload mode)
    - `0xF7E80400 = 0x00000A08` (AVIO config — pin muxing)
-   - (Stock `dsp-client` exported GPIO 5 as upload CS; Encore uses the kernel SPI driver's built-in CS)
+   - GPIO 5 is the chip select for the upload: output, a pulse HIGH → LOW before it, HIGH after it. Encore does the same as the stock `dsp-client`
 3. **Bit-reverse** each firmware byte (MSB↔LSB swap via lookup table)
-4. **Upload** over SPI at 1 MHz in 4-byte chunks
+4. **Upload** over SPI in 4-byte chunks: the first 1536 bytes at 1 MHz, the rest at 58,824 Hz
 5. **Pause** 10ms every 1536 bytes (block boundary)
-6. **Restore** AVIO registers for normal operation
-7. **Switch** SPI to 58,824 Hz messaging speed
-8. **Init GPIO** pins 4, 12, 13, 15 for bidirectional messaging
+6. **Restore** the audio clock register for normal operation. The AVIO registers stay as they are
+
+GPIO pins 4 (output, HIGH), 12, 13 and 15 (inputs) are set up before step 1.
 
 ### Firmware File Format
 
@@ -850,9 +850,9 @@ The application firmware follows a classic DSP interrupt-driven pattern:
 
 1. Write firmware in C using CCES on Windows/Linux
 2. Compile to ELF, convert to `.ldr` with `elfloader.exe`
-3. Copy `.ldr` to device (SSH, web UI upload, or USB)
-4. Encore uploads it at boot (or hot-reload via web API — reset + re-upload takes ~2s)
-5. If it doesn't work → reboot → stock firmware loads automatically
+3. Build it into your own image ([how](dsp-tools.md#uploading-to-the-device)) and install that
+4. Encore uploads it at boot
+5. If it doesn't work → install an image with the stock `.ldr`
 6. Iterate
 
 ### Alternative Approaches (No Custom DSP Firmware)
@@ -878,12 +878,14 @@ The SRAM dump and firmware disassembly confirmed that:
 
 ## Firmware Search Paths
 
-Encore (like the stock client before it) checks these locations in order when uploading
-DSP firmware, which is what makes custom-firmware testing safe and reversible:
+Encore checks these locations in order and uploads the first file it finds:
 
-1. `/media/usb/dsp-img.ldr` (USB override)
-2. `/data/test/dsp-img.ldr` (test override, writable)
-3. `/usr/share/dsp/dsp-img.ldr` (production, read-only rootfs)
+1. `/usr/share/dsp/dsp-img.ldr` (production, read-only rootfs)
+2. `/media/usb/dsp-img.ldr`
+3. `/data/test/dsp-img.ldr` (writable)
+
+The first one is always there on a normal image, so the other two are not used. See
+[dsp-tools.md](dsp-tools.md#uploading-to-the-device) for how to test custom firmware.
 
 ## Stock Software Notes
 
@@ -1044,8 +1046,9 @@ What works:
 
 - Firmware upload over SPI, following the stock register and GPIO sequence
 - Commands: volume, mic mute, version query, memory dump
-- Event reception by polling (200 ms interval): the `DSP_BOOTUP` event gates the unmute
-  sequence at boot, and version and memory-dump responses arrive the same way
+- Version and memory-dump responses
+- Event reception by polling, off by default. Set `ENCORE_DSP_EVENTS=1` to write the events
+  to the log. The amp is unmuted after the upload without waiting for `DSP_BOOTUP`
 
 The stock firmware's wake word events (`TRIGGER_FOUND` and friends) can arrive through the
 same polling path, but Encore does not act on them: the voice pipeline captures the DSP's
@@ -1056,7 +1059,8 @@ ARM side.
 
 | File | Purpose |
 |------|---------|
-| `encore/crates/encore-firmware/src/mcu/dsp.rs` | DSP driver: firmware upload, commands, memory dump (bounded SPI, no GPIO) |
+| `encore/crates/encore-firmware/src/mcu/dsp.rs` | DSP driver: firmware upload, commands, memory dump, events |
+| `encore/crates/encore-firmware/src/mcu/dsp_gpio.rs` | GPIO handshake for events, only used with `ENCORE_DSP_EVENTS` |
 | `encore/crates/encore-firmware/src/mcu/io_expander.rs` | IO Expander: amp/DAC mute, DSP reset |
 | `encore/crates/encore-firmware/src/audio/subsystem.rs` | Audio subsystem: DSP init, volume/mute routing |
 | `scripts/dsp/dsp_dump_memory.py` | Standalone Python script for full 320-page SRAM dump |

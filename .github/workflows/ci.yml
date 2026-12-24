@@ -30,18 +30,19 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust nightly
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: nightly-2025-12-07
           targets: armv7-unknown-linux-musleabihf, wasm32-unknown-unknown
           components: clippy, rustfmt
 
       - name: Cache cargo registry and build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -50,11 +51,66 @@ jobs:
           key: ${{ runner.os }}-cargo-test-${{ hashFiles('encore/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-test-
 
+      - name: Run the SSH password test that needs root
+        run: make test-ssh
+
       - name: Run tests
         run: make test
 
+      - name: Run the Spotify tests that need root
+        run: make test-spotify
+
+      - name: Play with Music Assistant's library
+        run: make test-sendspin
+
+      - name: Talk with Home Assistant's libraries
+        run: make test-voice
+
       - name: Lint (rustfmt + clippy)
         run: make lint
+
+  spotify-arm:
+    name: Spotify on 32-bit ARM
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The speaker's chip has 32 bits and its own C library. This runs the libraries that Encore
+    # brings for Spotify's player, and the tests around it, the way the speaker does. Spotify's
+    # player itself isn't involved: a stand-in takes its place.
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: nightly-2025-12-07
+          targets: armv7-unknown-linux-musleabihf, armv7-unknown-linux-gnueabihf
+
+      - name: Install QEMU and a cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user qemu-user-binfmt gcc-arm-linux-gnueabihf
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            encore/target
+          key: ${{ runner.os }}-cargo-arm-${{ hashFiles('encore/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-arm-
+
+      - name: Cache the packages for Spotify's player
+        uses: actions/cache@v6
+        with:
+          path: build/spotify-runtime/cache
+          key: spotify-runtime-${{ hashFiles('scripts/build/build_spotify_runtime.py') }}
+
+      - name: Run the Spotify tests on ARM
+        run: make test-spotify-arm
+
+      - name: Run the tests about numbers on ARM
+        run: make test-arm
 
   app:
     name: Desktop app
@@ -63,10 +119,10 @@ jobs:
     # installs them and runs clippy on the app, so a dependency update that breaks
     # the desktop build fails CI instead of reaching main.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust nightly
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: nightly-2025-12-07
           components: clippy
@@ -78,7 +134,7 @@ jobs:
             libayatana-appindicator3-dev librsvg2-dev
 
       - name: Cache cargo registry and build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -99,22 +155,22 @@ jobs:
     name: Build ARM binary
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust nightly
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: nightly-2025-12-07
           targets: armv7-unknown-linux-musleabihf, wasm32-unknown-unknown
 
       - name: Cache cargo tools
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/bin
           key: ${{ runner.os }}-cargo-tools-zigbuild-wasm-pack-1
 
       - name: Install zig
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.13.0
 
@@ -124,7 +180,7 @@ jobs:
           command -v wasm-pack || cargo install wasm-pack
 
       - name: Cache cargo registry and build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -133,6 +189,18 @@ jobs:
           key: ${{ runner.os }}-cargo-build-${{ hashFiles('encore/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-build-
 
+      - name: Cache the packages for Spotify's player
+        uses: actions/cache@v6
+        with:
+          path: build/spotify-runtime/cache
+          key: spotify-runtime-${{ hashFiles('scripts/build/build_spotify_runtime.py') }}
+
+      - name: Cache Spotify's logo
+        uses: actions/cache@v6
+        with:
+          path: encore/web/branding/spotify-*.svg
+          key: spotify-logo-${{ hashFiles('scripts/build/fetch_spotify_logos.py') }}
+
       - name: Build Encore
         run: make encore
 
@@ -140,20 +208,22 @@ jobs:
         run: ls -lh build/encore
 
       - name: Upload binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: encore-arm
-          path: build/encore
+          path: |
+            build/encore
+            build/usb_ssh
 
   firmware:
     name: Build firmware image
     runs-on: ubuntu-latest
     needs: build
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download Encore binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: encore-arm
           path: build
@@ -163,7 +233,7 @@ jobs:
 
       - name: Cache stock firmware image
         id: cache-stock
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: firmware/83_IMAGE_stock
           key: stock-firmware-83-image-b2e12178
@@ -196,11 +266,17 @@ jobs:
           # Intentionally no upload-artifact step: the combined firmware
           # contains Harman's rootfs and must not be redistributed.
 
+      - name: Log in to the image over SSH
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user qemu-user-binfmt sshpass squashfs-tools
+          sudo bash scripts/test/ssh_in_image.sh build/firmware/rootfs.squashfs
+
   verify:
     name: Verify
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # The history check needs every commit, not just the latest.
           fetch-depth: 0
@@ -211,16 +287,18 @@ jobs:
   audit:
     name: Dependency audit
     runs-on: ubuntu-latest
-    # Informational for now: surfaces RUSTSEC advisories in the logs without
-    # blocking PRs. Promote to a required check once the advisory allow-list is
-    # tuned. Uses stable Rust — cargo-audit only reads Cargo.lock, it does not
-    # build the project, so the pinned nightly is not needed here.
-    continue-on-error: true
+    # Fails when a crate in Cargo.lock has a known vulnerability. Update the crate,
+    # or if Encore can't reach the bug, add the advisory and the reason to
+    # encore/.cargo/audit.toml. Uses stable Rust — cargo-audit only reads
+    # Cargo.lock, it does not build the project, so the pinned nightly is not
+    # needed here.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
 
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked

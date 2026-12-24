@@ -8,6 +8,8 @@
 //! `encore-firmware`, which re-exports this module's items under the same
 //! `avrcp::` path so no call site needed to change.
 
+use crate::service::Order;
+
 /// AVCTP control-channel PSM.
 pub const PSM_AVCTP: u16 = 23;
 
@@ -330,8 +332,9 @@ pub enum CtEvent {
     TrackChanged,
     /// The source signalled a playback state change (play/pause/stop).
     PlaybackStatusChanged,
-    /// Play status: (song length ms, song position ms). 0xFFFFFFFF = unknown.
-    PlayStatus(u32, u32),
+    /// Play status: (song length ms, song position ms, whether it plays).
+    /// 0xFFFFFFFF = unknown, and so is `None`.
+    PlayStatus(u32, u32, Option<bool>),
     /// Live playback position (ms) from a position notification.
     Position(u32),
     /// Nothing actionable.
@@ -457,7 +460,12 @@ pub fn parse_ct_response(frame: &[u8]) -> CtEvent {
         }
         // GetPlayStatus response: length(4) position(4) status(1).
         PDU_GET_PLAY_STATUS if rsp == RSP_STABLE && params.len() >= 8 => {
-            CtEvent::PlayStatus(be32(&params[0..4]), be32(&params[4..8]))
+            let plays = match params.get(8) {
+                Some(1 | 3 | 4) => Some(true), // also while winding
+                Some(0 | 2) => Some(false),
+                _ => None,
+            };
+            CtEvent::PlayStatus(be32(&params[0..4]), be32(&params[4..8]), plays)
         }
         PDU_REGISTER_NOTIFICATION if rsp == RSP_CHANGED => match params.first() {
             // Playback status changed (play/pause) -> re-fetch metadata + play status.
@@ -476,20 +484,20 @@ pub fn parse_ct_response(frame: &[u8]) -> CtEvent {
 
 // ── Transport (PASSTHROUGH) — controller sends play/pause/next/prev ──
 pub const OP_PLAY: u8 = 0x44;
-pub const OP_STOP: u8 = 0x45;
 pub const OP_PAUSE: u8 = 0x46;
 pub const OP_FORWARD: u8 = 0x4B;
 pub const OP_BACKWARD: u8 = 0x4C;
 
-/// Map a dashboard transport key to an AVRCP passthrough operation id.
-pub fn passthrough_op(key: &str) -> Option<u8> {
-    Some(match key {
-        "play" => OP_PLAY,
-        "pause" => OP_PAUSE,
-        "stop" => OP_STOP,
-        "next" => OP_FORWARD,
-        "prev" => OP_BACKWARD,
-        _ => return None,
+/// Map an order to an AVRCP passthrough operation id.
+pub fn passthrough_op(order: Order) -> Option<u8> {
+    Some(match order {
+        Order::Play => OP_PLAY,
+        Order::Pause | Order::GiveWay => OP_PAUSE,
+        Order::Next => OP_FORWARD,
+        Order::Previous => OP_BACKWARD,
+        Order::Seek { .. } | Order::Shuffle { .. } | Order::Repeat { .. } | Order::Retry => {
+            return None
+        }
     })
 }
 
@@ -701,12 +709,13 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_op_maps_keys() {
-        assert_eq!(passthrough_op("play"), Some(OP_PLAY));
-        assert_eq!(passthrough_op("pause"), Some(OP_PAUSE));
-        assert_eq!(passthrough_op("next"), Some(OP_FORWARD));
-        assert_eq!(passthrough_op("prev"), Some(OP_BACKWARD));
-        assert_eq!(passthrough_op("bogus"), None);
+    fn passthrough_op_maps_orders() {
+        assert_eq!(passthrough_op(Order::Play), Some(OP_PLAY));
+        assert_eq!(passthrough_op(Order::Pause), Some(OP_PAUSE));
+        assert_eq!(passthrough_op(Order::GiveWay), Some(OP_PAUSE));
+        assert_eq!(passthrough_op(Order::Next), Some(OP_FORWARD));
+        assert_eq!(passthrough_op(Order::Previous), Some(OP_BACKWARD));
+        assert_eq!(passthrough_op(Order::Seek { position_ms: 0 }), None);
     }
 
     #[test]
@@ -744,8 +753,13 @@ mod tests {
         frame.extend_from_slice(&params);
         assert_eq!(
             parse_ct_response(&frame),
-            CtEvent::PlayStatus(240_000, 42_000)
+            CtEvent::PlayStatus(240_000, 42_000, Some(true))
         );
+        for (status, plays) in [(0x00, Some(false)), (0x02, Some(false)), (0xFF, None)] {
+            *frame.last_mut().unwrap() = status;
+            let expected = CtEvent::PlayStatus(240_000, 42_000, plays);
+            assert_eq!(parse_ct_response(&frame), expected);
+        }
 
         // PLAYBACK_POS_CHANGED notification: event(1) + position(4).
         let mut frame = vec![0x02, 0x11, 0x0E, RSP_CHANGED, SUBUNIT_PANEL, OP_VENDOR];

@@ -10,6 +10,8 @@ pub mod mdns;
 pub mod ntp;
 pub mod wpa;
 
+use crate::lights::Front;
+use crate::plugin::settings::SettingsFile;
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::Result;
 use encore_common::protocol::{NetworkState, ServerMsg, SubsystemState, WifiConnectResult};
@@ -41,82 +43,8 @@ pub enum NetworkCmd {
     SetApRequested(bool),
     /// Device name changed — re-register mDNS + DHCP hostname.
     SetDeviceName(String),
-    /// Group coordinator changed the Spotify Connect zone. `advertise=false`
-    /// removes the `_spotify-connect._tcp` advert entirely (follower disappears
-    /// from the picker); `advertise=true` (re)advertises it under `name`.
-    SetSpotifyZone { advertise: bool, name: String },
-    /// Enable, disable, or update the `_sendspin._tcp` mDNS service live.
-    SetSendspinService {
-        advertise: bool,
-        name: String,
-        port: u16,
-    },
-    /// Replace any active voice satellite mDNS record (`_wyoming._tcp` or
-    /// `_esphomelib._tcp`) so only the active protocol is advertised.
-    SetVoiceService(VoiceMdnsSpec),
-}
-
-/// Desired voice satellite mDNS advertisement.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VoiceMdnsSpec {
-    Disabled,
-    Wyoming { name: String, port: u16 },
-    Esphome { friendly_name: String, port: u16 },
-}
-
-/// Build the mDNS service record for the active voice protocol, if enabled.
-pub(crate) fn build_voice_mdns_service(
-    spec: &VoiceMdnsSpec,
-    hostname: &str,
-) -> Option<mdns::MdnsService> {
-    match spec {
-        VoiceMdnsSpec::Disabled => None,
-        VoiceMdnsSpec::Wyoming { name, port } => {
-            let effective_port = if *port == 0 {
-                crate::wyoming::DEFAULT_PORT
-            } else {
-                *port
-            };
-            Some(mdns::MdnsService {
-                service_type: "_wyoming._tcp".into(),
-                instance_name: name.clone(),
-                port: effective_port,
-                txt: vec![],
-            })
-        }
-        VoiceMdnsSpec::Esphome {
-            friendly_name,
-            port,
-        } => {
-            let effective_port = if *port == 0 {
-                crate::esphome::DEFAULT_PORT
-            } else {
-                *port
-            };
-            let mac = crate::voice::audio::format_mac_lower_no_sep(
-                &crate::voice::audio::read_wlan_mac_bytes(),
-            );
-            Some(mdns::MdnsService {
-                service_type: "_esphomelib._tcp".into(),
-                instance_name: dhcp_name(hostname),
-                port: effective_port,
-                txt: vec![
-                    format!("friendly_name={friendly_name}"),
-                    format!("version={}", encore_common::VERSION),
-                    format!("mac={mac}"),
-                    "platform=Linux".into(),
-                    "board=hk-invoke".into(),
-                    "network=wifi".into(),
-                    format!(
-                        "api_encryption={}",
-                        crate::esphome::noise::NOISE_PROTOCOL_NAME
-                    ),
-                    "project_name=encore.invoke".into(),
-                    format!("project_version={}", encore_common::VERSION),
-                ],
-            })
-        }
-    }
+    /// Announce a service of this type, so that apps find it, or stop doing so.
+    Announce(&'static str, Option<mdns::MdnsService>),
 }
 
 /// Internal state machine states.
@@ -151,10 +79,6 @@ const MONITOR_INTERVAL: Duration = Duration::from_secs(5);
 /// Cached AP frequency in MHz (set by start_ap_on_band, read by to_protocol_state).
 static AP_FREQ_MHZ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const CONFIG_PATH: &str = "/lsync/encore/config.toml";
-/// Lazily cached AP SSID (derived from MAC on first call).
-fn ap_ssid() -> String {
-    ap::default_ap_ssid()
-}
 /// How many monitor ticks to wait before retrying WiFi connection.
 /// At 5s interval, 12 ticks = 60 seconds between retries.
 const WIFI_RETRY_TICKS: u16 = 12;
@@ -163,7 +87,17 @@ const POOR_SIGNAL_WARN_TICKS: u8 = 3;
 /// Ticks between AP bring-up attempts after a failed reconcile (6 × 5s = 30s).
 const AP_RECONCILE_TICKS: u8 = 6;
 
+/// Whether the speaker is on someone's Wi-Fi, rather than only offering its own.
+fn is_connected(state: &NetState) -> bool {
+    matches!(
+        state,
+        NetState::ApConnected { .. } | NetState::WifiOnly { .. }
+    )
+}
+
 pub struct NetworkSubsystem {
+    /// Keeps the Wi-Fi password.
+    settings: Arc<SettingsFile>,
     ws_tx: Option<broadcast::Sender<String>>,
     cmd_rx: Option<mpsc::Receiver<NetworkCmd>>,
     /// Shared flag so the web server knows if AP is active (for captive portal).
@@ -187,12 +121,14 @@ pub struct NetworkSubsystem {
 
 impl NetworkSubsystem {
     pub fn new(
+        settings: Arc<SettingsFile>,
         ws_tx: Option<broadcast::Sender<String>>,
         cmd_rx: Option<mpsc::Receiver<NetworkCmd>>,
         ap_active: Arc<AtomicBool>,
         mdns_services: Vec<mdns::MdnsService>,
     ) -> Self {
         Self {
+            settings,
             ws_tx,
             cmd_rx,
             ap_active,
@@ -204,6 +140,22 @@ impl NetworkSubsystem {
             wifi_result_cache: Arc::new(std::sync::Mutex::new(None)),
             network_state_cache: Arc::new(std::sync::Mutex::new(None)),
             led_tx: None,
+        }
+    }
+
+    /// Replaces the announcement of one type of service.
+    fn announce(&mut self, kind: &str, wanted: Option<mdns::MdnsService>, connected: bool) {
+        let mut all = self.mdns_services.iter();
+        if all.find(|s| s.service_type == kind) == wanted.as_ref() {
+            return;
+        }
+        info!("Network: {kind} is announced: {}", wanted.is_some());
+        self.mdns_services.retain(|s| s.service_type != kind);
+        self.mdns_services.extend(wanted);
+        // The responder takes its services when it starts.
+        self.unregister_mdns();
+        if connected {
+            self.register_mdns();
         }
     }
 
@@ -237,22 +189,18 @@ impl NetworkSubsystem {
 
     /// Broadcast network state change to dashboard via WebSocket.
     fn broadcast_state(&self, state: &NetworkState) {
+        self.send_led(crate::led::LedCmd::Front(match state {
+            NetworkState::Connected { .. } | NetworkState::ConnectedWithAp { .. } => Front::Ready,
+            NetworkState::ApMode { .. } => Front::WifiSetup,
+            NetworkState::Connecting { .. } | NetworkState::Disconnected => Front::NotReady,
+        }));
+
         // Update cache for reconnecting WebSocket clients
         if let Ok(mut guard) = self.network_state_cache.lock() {
             *guard = Some(state.clone());
         }
         if let Some(ref tx) = self.ws_tx {
             let msg = ServerMsg::NetworkChanged(state.clone());
-            if let Ok(json) = serde_json::to_string(&msg) {
-                let _ = tx.send(json);
-            }
-        }
-    }
-
-    /// Broadcast a WifiConnectResult to the dashboard.
-    fn broadcast_wifi_result(&self, result: &WifiConnectResult) {
-        if let Some(ref tx) = self.ws_tx {
-            let msg = ServerMsg::WifiConnectResult(result.clone());
             if let Ok(json) = serde_json::to_string(&msg) {
                 let _ = tx.send(json);
             }
@@ -309,11 +257,15 @@ impl NetworkSubsystem {
 
     /// Convert internal state to protocol NetworkState.
     fn to_protocol_state(&self, state: &NetState) -> NetworkState {
+        let config = self.settings.read().network;
+        let (ap_ssid, ap_password) = ap::credentials(&config);
+        let ap_has_own_password = ap_password != ap::USUAL_PASSWORD;
         match state {
             NetState::ApOnly => NetworkState::ApMode {
-                ssid: ap_ssid(),
+                ssid: ap_ssid,
                 clients: ap::client_count(),
                 ap_frequency_mhz: AP_FREQ_MHZ.load(Ordering::Relaxed),
+                ap_has_own_password,
             },
             NetState::ApConnecting { ssid } => NetworkState::Connecting { ssid: ssid.clone() },
             NetState::ApConnected {
@@ -328,9 +280,10 @@ impl NetworkSubsystem {
                 signal: *signal,
                 hostname: self.hostname.clone(),
                 frequency_mhz: *sta_freq,
-                ap_ssid: ap_ssid(),
+                ap_ssid,
                 ap_clients: ap::client_count(),
                 ap_frequency_mhz: *ap_freq,
+                ap_has_own_password,
             },
             NetState::WifiOnly {
                 ssid,
@@ -359,16 +312,16 @@ impl Subsystem for NetworkSubsystem {
         ctx.health.set_state(SubsystemState::Running);
 
         // Apply firewall immediately
+        firewall::switch_ipv6_off();
         firewall::apply().unwrap_or_else(|e| warn!("Firewall setup failed: {}", e));
 
         // Load config to determine initial state
-        let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(CONFIG_PATH))
-            .unwrap_or_default();
+        let cfg = self.settings.read();
         // Runtime AP demand. The AP is a first-class on-demand service: when no
         // STA is usable it is up for setup/fallback; once the STA is connected it
         // is up only when something explicitly needs it (group host, manual).
         // Raised/lowered via NetworkCmd::SetApRequested. Replaces the old static
-        // `ap_keep_alive` policy (the single radio decides at runtime).
+        // policy (the single radio decides at runtime).
         let explicit_ap_demand = Arc::new(AtomicBool::new(false));
 
         let has_wifi = cfg
@@ -490,13 +443,15 @@ impl Subsystem for NetworkSubsystem {
                 ssid_clone
             );
             let wc = wifi_connecting.clone();
+            let settings = self.settings.clone();
             let ws = self.ws_tx.clone();
             let ap = self.ap_active.clone();
             let cache = self.wifi_result_cache.clone();
             let ap_wanted = explicit_ap_demand.load(Ordering::Relaxed);
             tokio::task::spawn_blocking(move || {
                 wc.store(true, Ordering::Relaxed);
-                let result = connect_wifi_blocking(&ssid_clone, &pw_clone, &hn_clone, ap_wanted);
+                let result =
+                    connect_wifi_blocking(&settings, &ssid_clone, &pw_clone, &hn_clone, ap_wanted);
                 wc.store(false, Ordering::Relaxed);
                 // Update AP flag and cache result (like user-initiated path)
                 ap.store(ap::is_ap_running(), Ordering::Relaxed);
@@ -522,9 +477,14 @@ impl Subsystem for NetworkSubsystem {
         // Cooldown ticks after AP TX-error reset — skip TX checks to let
         // the interface stabilize (counters reset, beacons start flowing).
         let mut tx_reset_cooldown: u8 = 6; // skip first 30s (boot settling)
+        let mut firewall_check = interval(std::time::Duration::from_secs(30));
 
         loop {
             tokio::select! {
+                _ = firewall_check.tick() => {
+                    // This can wait for others, so nothing here waits for it.
+                    tokio::task::spawn_blocking(firewall::look_after);
+                }
                 _ = ticker.tick() => {
                     // Heartbeat
                     let now = std::time::SystemTime::now()
@@ -668,10 +628,11 @@ impl Subsystem for NetworkSubsystem {
                                     let hn_c = dhcp_name(&self.hostname);
                                     warn!("Network: WiFi not connected, retrying (next retry in {}s)", wifi_retry_ticks as u32 * 5);
                                     let wc = wifi_connecting.clone();
+                                    let settings = self.settings.clone();
                                     let ap_wanted = explicit_ap_demand.load(Ordering::Relaxed);
                                     tokio::task::spawn_blocking(move || {
                                         wc.store(true, Ordering::Relaxed);
-                                        let r = connect_wifi_blocking(&ssid_c, &pw_c, &hn_c, ap_wanted);
+                                        let r = connect_wifi_blocking(&settings, &ssid_c, &pw_c, &hn_c, ap_wanted);
                                         wc.store(false, Ordering::Relaxed);
                                         r
                                     });
@@ -890,10 +851,11 @@ impl Subsystem for NetworkSubsystem {
                                     let hn_c = dhcp_name(&self.hostname);
                                     warn!("Network: WiFi recovery retry (next retry in {}s)", wifi_retry_ticks as u32 * 5);
                                     let wc = wifi_connecting.clone();
+                                    let settings = self.settings.clone();
                                     let ap_wanted = explicit_ap_demand.load(Ordering::Relaxed);
                                     tokio::task::spawn_blocking(move || {
                                         wc.store(true, Ordering::Relaxed);
-                                        let r = connect_wifi_blocking(&ssid_c, &pw_c, &hn_c, ap_wanted);
+                                        let r = connect_wifi_blocking(&settings, &ssid_c, &pw_c, &hn_c, ap_wanted);
                                         wc.store(false, Ordering::Relaxed);
                                         r
                                     });
@@ -955,9 +917,7 @@ impl Subsystem for NetworkSubsystem {
                             wifi_password = password.clone();
 
                             // Update hostname from current config
-                            let file_cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(CONFIG_PATH))
-                                .unwrap_or_default();
-                            self.hostname = sanitize_hostname(&file_cfg.device.name);
+                            self.hostname = sanitize_hostname(&self.settings.read().device.name);
 
                             // Transition to connecting; reset backoff (explicit user request)
                             connecting_ticks = 0;
@@ -977,10 +937,11 @@ impl Subsystem for NetworkSubsystem {
                             let hn = dhcp_name(&self.hostname);
                             let cache = self.wifi_result_cache.clone();
                             let wc = wifi_connecting.clone();
+                            let settings = self.settings.clone();
                             let ap_wanted = explicit_ap_demand.load(Ordering::Relaxed);
                             tokio::task::spawn_blocking(move || {
                                 wc.store(true, Ordering::Relaxed);
-                                let result = connect_wifi_user(&ssid, &password, &hn, ap_wanted);
+                                let result = connect_wifi_user(&settings, &ssid, &password, &hn, ap_wanted);
                                 wc.store(false, Ordering::Relaxed);
                                 // Update ap_active flag (AP may have been restarted on STA band, or left running on failure)
                                 ap_active.store(ap::is_ap_running(), Ordering::Relaxed);
@@ -1014,179 +975,28 @@ impl Subsystem for NetworkSubsystem {
                         }
                         Some(NetworkCmd::SetDeviceName(name)) => {
                             let new_hostname = sanitize_hostname(&name);
-                            let mut service_renamed = false;
-                            let esphome_instance = dhcp_name(&new_hostname);
-                            for svc in &mut self.mdns_services {
-                                if svc.service_type == "_sendspin._tcp" && svc.instance_name != name {
-                                    svc.instance_name = name.clone();
-                                    svc.txt.retain(|t| !t.starts_with("name="));
-                                    svc.txt.push(format!("name={name}"));
-                                    service_renamed = true;
-                                } else if svc.service_type == "_wyoming._tcp"
-                                    && svc.instance_name != name
-                                {
-                                    svc.instance_name = name.clone();
-                                    service_renamed = true;
-                                } else if svc.service_type == "_esphomelib._tcp" {
-                                    let expected_txt = format!("friendly_name={name}");
-                                    let has_txt = svc.txt.contains(&expected_txt);
-                                    if svc.instance_name != esphome_instance || !has_txt {
-                                        svc.instance_name = esphome_instance.clone();
-                                        svc.txt.retain(|t| !t.starts_with("friendly_name="));
-                                        svc.txt.push(expected_txt);
-                                        service_renamed = true;
-                                    }
-                                }
-                            }
-                            if new_hostname != self.hostname || service_renamed {
-                                let hostname_changed = new_hostname != self.hostname;
-                                if hostname_changed {
-                                    info!("Network: hostname changed {} -> {}", self.hostname, new_hostname);
-                                    self.hostname = new_hostname;
-                                }
+                            if new_hostname != self.hostname {
+                                info!("Network: hostname changed {} -> {}", self.hostname, new_hostname);
+                                self.hostname = new_hostname;
                                 // Re-register mDNS with new name
                                 self.unregister_mdns();
                                 if matches!(state, NetState::ApConnected { .. } | NetState::WifiOnly { .. }) {
                                     self.register_mdns();
                                 }
-                                if hostname_changed {
-                                    // Renew DHCP lease with new hostname
-                                    let hn = dhcp_name(&self.hostname);
-                                    tokio::task::spawn_blocking(move || {
-                                        let _ = std::process::Command::new("dhcpcd")
-                                            .args(["wlan0", "--noarp", "-h", &hn, "--timeout", "5"])
-                                            .status();
-                                    });
-                                    // Broadcast updated state (hostname appears in NetworkState)
-                                    let proto = self.to_protocol_state(&state);
-                                    self.broadcast_state(&proto);
-                                }
-                            }
-                        }
-                        Some(NetworkCmd::SetSpotifyZone { advertise, name }) => {
-                            // The group coordinator owns the single Spotify Connect
-                            // identity. Rename or remove the `_spotify-connect` mDNS
-                            // entry, then restart the responder (register_mdns is a
-                            // no-op while one exists, so unregister first — mirrors
-                            // SetDeviceName).
-                            let svc_type = "_spotify-connect._tcp";
-                            let current = self
-                                .mdns_services
-                                .iter()
-                                .find(|s| s.service_type == svc_type)
-                                .map(|s| s.instance_name.clone());
-                            let desired = if advertise { Some(name.clone()) } else { None };
-                            if current != desired {
-                                info!("Network: spotify zone {:?} -> {:?}", current, desired);
-                                self.mdns_services.retain(|s| s.service_type != svc_type);
-                                if let Some(n) = desired {
-                                    self.mdns_services.push(mdns::MdnsService {
-                                        service_type: svc_type.into(),
-                                        instance_name: n,
-                                        port: crate::spotify::ZEROCONF_PORT,
-                                        txt: vec!["VERSION=1.0".into(), "CPath=/".into()],
-                                    });
-                                }
-                                self.unregister_mdns();
-                                if matches!(state, NetState::ApConnected { .. } | NetState::WifiOnly { .. }) {
-                                    self.register_mdns();
-                                }
-                            }
-                        }
-                        Some(NetworkCmd::SetSendspinService {
-                            advertise,
-                            name,
-                            port,
-                        }) => {
-                            let svc_type = "_sendspin._tcp";
-                            let effective_port = if port == 0 {
-                                crate::sendspin::DEFAULT_PORT
-                            } else {
-                                port
-                            };
-                            let current = self
-                                .mdns_services
-                                .iter()
-                                .find(|s| s.service_type == svc_type)
-                                .map(|s| (s.instance_name.clone(), s.port));
-                            let desired = if advertise {
-                                Some((name.clone(), effective_port))
-                            } else {
-                                None
-                            };
-                            if current != desired {
-                                info!("Network: sendspin mDNS {:?} -> {:?}", current, desired);
-                                self.mdns_services.retain(|s| s.service_type != svc_type);
-                                if let Some((n, p)) = desired {
-                                    self.mdns_services.push(mdns::MdnsService {
-                                        service_type: svc_type.into(),
-                                        instance_name: n.clone(),
-                                        port: p,
-                                        txt: vec![
-                                            format!("path={}", crate::sendspin::WS_PATH),
-                                            format!("name={n}"),
-                                        ],
-                                    });
-                                }
-                                self.unregister_mdns();
-                                if matches!(
-                                    state,
-                                    NetState::ApConnected { .. } | NetState::WifiOnly { .. }
-                                ) {
-                                    self.register_mdns();
-                                }
-                            }
-                        }
-                        Some(NetworkCmd::SetVoiceService(spec)) => {
-                            let current: Vec<(String, String, u16, Vec<String>)> = self
-                                .mdns_services
-                                .iter()
-                                .filter(|s| {
-                                    matches!(
-                                        s.service_type.as_str(),
-                                        "_wyoming._tcp" | "_esphomelib._tcp"
-                                    )
-                                })
-                                .map(|s| {
-                                    (
-                                        s.service_type.clone(),
-                                        s.instance_name.clone(),
-                                        s.port,
-                                        s.txt.clone(),
-                                    )
-                                })
-                                .collect();
-                            let desired_svc = build_voice_mdns_service(&spec, &self.hostname);
-                            let desired: Vec<(String, String, u16, Vec<String>)> = desired_svc
-                                .iter()
-                                .map(|s| {
-                                    (
-                                        s.service_type.clone(),
-                                        s.instance_name.clone(),
-                                        s.port,
-                                        s.txt.clone(),
-                                    )
-                                })
-                                .collect();
-                            if current != desired {
-                                info!("Network: voice mDNS {:?} -> {:?}", current, desired);
-                                self.mdns_services.retain(|s| {
-                                    !matches!(
-                                        s.service_type.as_str(),
-                                        "_wyoming._tcp" | "_esphomelib._tcp"
-                                    )
+                                // Renew DHCP lease with new hostname
+                                let hn = dhcp_name(&self.hostname);
+                                tokio::task::spawn_blocking(move || {
+                                    let _ = std::process::Command::new("dhcpcd")
+                                        .args(["wlan0", "--noarp", "-h", &hn, "--timeout", "5"])
+                                        .status();
                                 });
-                                if let Some(svc) = desired_svc {
-                                    self.mdns_services.push(svc);
-                                }
-                                self.unregister_mdns();
-                                if matches!(
-                                    state,
-                                    NetState::ApConnected { .. } | NetState::WifiOnly { .. }
-                                ) {
-                                    self.register_mdns();
-                                }
+                                // Broadcast updated state (hostname appears in NetworkState)
+                                let proto = self.to_protocol_state(&state);
+                                self.broadcast_state(&proto);
                             }
+                        }
+                        Some(NetworkCmd::Announce(kind, service)) => {
+                            self.announce(kind, service, is_connected(&state));
                         }
                         None => {
                             info!("Network: command channel closed");
@@ -1393,25 +1203,28 @@ fn reconcile_ap(ssid: &str, sta_freq: u32, want_ap: bool, wpa: &WpaClient) -> (b
 /// scan/association) → STA connect → DHCP → reconcile the AP to demand. On any
 /// failure the AP is restored so the device stays reachable.
 fn connect_wifi_blocking(
+    settings: &SettingsFile,
     ssid: &str,
     password: &str,
     dhcp_hostname: &str,
     ap_wanted: bool,
 ) -> WifiConnectResult {
-    connect_wifi_inner(ssid, password, dhcp_hostname, false, ap_wanted)
+    connect_wifi_inner(settings, ssid, password, dhcp_hostname, false, ap_wanted)
 }
 
 /// User-initiated WiFi connection with pre-connect scan gate.
 fn connect_wifi_user(
+    settings: &SettingsFile,
     ssid: &str,
     password: &str,
     dhcp_hostname: &str,
     ap_wanted: bool,
 ) -> WifiConnectResult {
-    connect_wifi_inner(ssid, password, dhcp_hostname, true, ap_wanted)
+    connect_wifi_inner(settings, ssid, password, dhcp_hostname, true, ap_wanted)
 }
 
 fn connect_wifi_inner(
+    settings: &SettingsFile,
     ssid: &str,
     password: &str,
     dhcp_hostname: &str,
@@ -1621,12 +1434,11 @@ fn connect_wifi_inner(
     // can fail or panic, and credential persistence is critical. This is the
     // primary persistence mechanism: wpa_supplicant's save_config is broken on
     // this platform (Android socket FD mechanism).
-    let config_path = std::path::Path::new(CONFIG_PATH);
-    let mut file_cfg =
-        encore_common::config::EncoreConfigFile::load(config_path).unwrap_or_default();
-    file_cfg.network.wifi_ssid = Some(ssid.to_string());
-    file_cfg.network.wifi_password = Some(password.to_string());
-    match file_cfg.save(config_path) {
+    let saved = settings.replace(|c| {
+        c.network.wifi_ssid = Some(ssid.to_string());
+        c.network.wifi_password = Some(password.to_string());
+    });
+    match saved {
         Ok(()) => {
             // Flush to NAND — yaffs2 may buffer writes
             let _ = std::process::Command::new("sync").status();
@@ -1691,11 +1503,6 @@ fn read_wifi_signal() -> Option<i8> {
     None
 }
 
-/// Get wlan0's IPv4 address as a `std::net::IpAddr` (for Spotify discovery binding).
-pub fn get_wlan_ip() -> Option<std::net::IpAddr> {
-    read_interface_ip("wlan0").and_then(|s| s.parse::<std::net::IpAddr>().ok())
-}
-
 fn read_interface_ip(iface: &str) -> Option<String> {
     let dev = std::fs::read_to_string("/proc/net/dev").ok()?;
     if !dev
@@ -1727,7 +1534,7 @@ fn read_interface_ip(iface: &str) -> Option<String> {
 
 /// Extract the short name from a `.local` hostname for DHCP registration.
 /// `"encore.local"` → `"encore"`, `"living-room.local"` → `"living-room"`.
-pub(crate) fn dhcp_name(hostname: &str) -> String {
+fn dhcp_name(hostname: &str) -> String {
     hostname
         .strip_suffix(".local")
         .unwrap_or(hostname)
@@ -1737,18 +1544,7 @@ pub(crate) fn dhcp_name(hostname: &str) -> String {
 /// Sanitize a device name into a valid mDNS hostname.
 /// Lowercase, replace spaces/underscores with hyphens, strip non-alphanumeric.
 pub fn sanitize_hostname(name: &str) -> String {
-    let sanitized: String = name
-        .to_lowercase()
-        .chars()
-        .map(|c| if c == ' ' || c == '_' { '-' } else { c })
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-        .collect();
-    let trimmed = sanitized.trim_matches('-').to_string();
-    if trimmed.is_empty() {
-        "encore.local".into()
-    } else {
-        format!("{}.local", trimmed)
-    }
+    format!("{}.local", crate::home::host_name(name))
 }
 
 #[cfg(test)]

@@ -1,10 +1,9 @@
-//! Setup wizard — first-boot flow (WiFi + device name).
+//! Setup wizard — first-boot flow (WiFi, device name, certificate, SSH).
 
 use crate::dom;
 use encore_common::protocol::{ClientMsg, NetworkState, WifiCredentials};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
-use wasm_bindgen_futures::JsFuture;
 
 pub fn render(container: &web_sys::Element) {
     let step = crate::state::with(|s| s.setup_step);
@@ -13,7 +12,8 @@ pub fn render(container: &web_sys::Element) {
         1 => render_wifi(container),
         2 => render_name(container),
         3 => render_trust_cert(container),
-        4 => render_success(container),
+        4 => render_ssh(container),
+        5 => render_success(container),
         _ => render_welcome(container),
     }
 }
@@ -104,10 +104,7 @@ fn scan_wifi_setup() {
     }
 
     wasm_bindgen_futures::spawn_local(async {
-        let origin = dom::api_origin();
-        let url = format!("{}/api/wifi/scan", origin);
-
-        match fetch_json(&url).await {
+        match crate::link::get("/api/wifi/scan").await {
             Ok(text) => {
                 if let Some(list_el) = dom::get_el("setup-wifi-networks") {
                     dom::clear(&list_el);
@@ -292,7 +289,9 @@ fn render_name(container: &web_sys::Element) {
     dom::set_style(&btn, "font-size", "16px");
     dom::set_style(&btn, "padding", "12px 24px");
     dom::on_click(&btn, || {
-        crate::state::with_mut(|s| s.setup_step = 3);
+        // The app keeps track of the certificate itself. Only a browser needs it installed.
+        let next = if dom::has_tauri() { 4 } else { 3 };
+        crate::state::with_mut(|s| s.setup_step = next);
         if let Some(content) = dom::get_el("content") {
             dom::clear(&content);
             render(&content);
@@ -390,6 +389,34 @@ fn render_trust_cert(container: &web_sys::Element) {
     dom::append(container, &card);
 }
 
+fn render_ssh(container: &web_sys::Element) {
+    let card = dom::create_div();
+    dom::set_class(&card, "card");
+    dom::set_style(&card, "padding", "24px");
+    let heading = dom::el("div", "card-title", Some("Step 4: SSH (Optional)"));
+    dom::append(&card, &heading);
+    let desc = dom::el(
+        "div",
+        "text-muted",
+        Some("For repairs and experiments. Closed until you set a password."),
+    );
+    dom::set_style(&desc, "margin-bottom", "16px");
+    dom::append(&card, &desc);
+
+    crate::ssh::setup_form(&card);
+
+    let next = dom::el("button", "btn mt-16", Some("Continue"));
+    dom::on_click(&next, || {
+        crate::state::with_mut(|s| s.setup_step = 5);
+        if let Some(content) = dom::get_el("content") {
+            dom::clear(&content);
+            render(&content);
+        }
+    });
+    dom::append(&card, &next);
+    dom::append(container, &card);
+}
+
 fn cert_instruction(parent: &web_sys::Element, platform: &str, steps: &str) {
     let row = dom::create_div();
     dom::set_style(&row, "margin-bottom", "8px");
@@ -444,26 +471,6 @@ fn render_success(container: &web_sys::Element) {
     });
     dom::append(&card, &info);
 
-    // AP keep alive toggle
-    let toggle_row = dom::create_div();
-    dom::set_class(&toggle_row, "flex justify-between items-center");
-    dom::set_style(&toggle_row, "margin-bottom", "8px");
-    let toggle_label = dom::el("span", "", Some("Keep Access Point running"));
-    dom::append(&toggle_row, &toggle_label);
-
-    let toggle = dom::create_el("input");
-    toggle.set_id("setup-ap-keep-alive");
-    dom::set_attr(&toggle, "type", "checkbox");
-    dom::set_attr(&toggle, "checked", "true");
-    dom::append(&toggle_row, &toggle);
-    dom::append(&card, &toggle_row);
-
-    let toggle_desc = dom::el("div", "text-muted text-sm", Some(
-        "The AP provides emergency access if WiFi fails. You can change this later in Network settings."
-    ));
-    dom::set_style(&toggle_desc, "margin-bottom", "24px");
-    dom::append(&card, &toggle_desc);
-
     // Finish button
     let btn = dom::el("button", "btn", Some("Finish Setup"));
     dom::set_style(&btn, "font-size", "16px");
@@ -492,29 +499,15 @@ fn finish_setup() {
     } else {
         device_name
     };
-    let ap_keep_alive = get_checkbox("setup-ap-keep-alive");
 
     // POST /api/setup/complete
     wasm_bindgen_futures::spawn_local(async move {
-        let window = dom::window();
-        let origin = dom::api_origin();
-        let url = format!("{}/api/setup/complete", origin);
-
         let body = serde_json::json!({
             "device_name": device_name,
-            "ap_keep_alive": ap_keep_alive,
         });
 
-        let opts = web_sys::RequestInit::new();
-        opts.set_method("POST");
-        opts.set_body(&JsValue::from_str(&body.to_string()));
-
-        let headers = web_sys::Headers::new().unwrap();
-        headers.set("Content-Type", "application/json").ok();
-        opts.set_headers(&headers);
-
-        let request = web_sys::Request::new_with_str_and_init(&url, &opts).unwrap();
-        let _ = JsFuture::from(window.fetch_with_request(&request)).await;
+        let body = Some(body.to_string());
+        let _ = crate::link::request("POST", "/api/setup/complete", body).await;
 
         // Mark setup complete and navigate to dashboard
         crate::state::with_mut(|s| {
@@ -528,7 +521,7 @@ fn finish_setup() {
         }
 
         // Navigate to dashboard
-        window.location().set_hash("dashboard").ok();
+        dom::window().location().set_hash("dashboard").ok();
     });
 }
 
@@ -537,25 +530,6 @@ fn get_input_value(id: &str) -> String {
         .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
         .map(|input| input.value())
         .unwrap_or_default()
-}
-
-fn get_checkbox(id: &str) -> bool {
-    dom::get_el(id)
-        .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
-        .map(|input| input.checked())
-        .unwrap_or(true)
-}
-
-async fn fetch_json(url: &str) -> Result<String, String> {
-    let window = dom::window();
-    let resp_val = JsFuture::from(window.fetch_with_str(url))
-        .await
-        .map_err(|e| format!("{:?}", e))?;
-    let resp: web_sys::Response = resp_val.unchecked_into();
-    let text_val = JsFuture::from(resp.text().map_err(|e| format!("{:?}", e))?)
-        .await
-        .map_err(|e| format!("{:?}", e))?;
-    text_val.as_string().ok_or_else(|| "not a string".into())
 }
 
 /// Called by the WebSocket dispatcher when a WifiConnectResult arrives during setup.

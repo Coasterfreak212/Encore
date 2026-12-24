@@ -91,6 +91,37 @@ where
     cb.forget();
 }
 
+/// Calls `f` with the new value once a field or slider is let go, or a choice made.
+pub fn on_change(el: &Element, f: impl Fn(String) + 'static) {
+    listen(el, "change", move |e| {
+        let target = e.target().map(wasm_bindgen::JsValue::from);
+        let value = target.and_then(|t| js_sys::Reflect::get(&t, &"value".into()).ok());
+        if let Some(value) = value.and_then(|v| v.as_string()) {
+            f(value);
+        }
+    });
+}
+
+/// Calls `f` when a form is sent, by button or by Enter, instead of loading a new page.
+pub fn on_submit(el: &Element, f: impl Fn() + 'static) {
+    listen(el, "submit", move |e| {
+        e.prevent_default();
+        f();
+    });
+}
+
+/// Calls `f` when a picture can't be loaded.
+pub fn on_error(el: &Element, f: impl Fn() + 'static) {
+    listen(el, "error", move |_| f());
+}
+
+fn listen(el: &Element, event: &str, f: impl Fn(web_sys::Event) + 'static) {
+    let cb = Closure::<dyn FnMut(_)>::new(f);
+    el.add_event_listener_with_callback(event, cb.as_ref().unchecked_ref())
+        .ok();
+    cb.forget();
+}
+
 pub fn on_input<F>(el: &Element, f: F)
 where
     F: FnMut(String) + 'static,
@@ -126,6 +157,73 @@ pub fn canvas(width: u32, height: u32) -> (HtmlCanvasElement, web_sys::CanvasRen
         .unwrap()
         .unchecked_into::<web_sys::CanvasRenderingContext2d>();
     (canvas, ctx)
+}
+
+/// A link that opens beside the dashboard. Without a page to lead to it is only text, see
+/// [`set_link`].
+pub fn link(class: &str, text: &str, to: &str) -> Element {
+    let a = el("a", class, Some(text));
+    set_attr(&a, "target", "_blank");
+    set_attr(&a, "rel", "noopener noreferrer");
+    set_link(&a, to);
+    a
+}
+
+/// Addresses can come from a speaker, so nothing but pages on the web is accepted.
+pub fn set_link(a: &Element, to: &str) {
+    if to.starts_with("https://") {
+        set_attr(a, "href", to);
+    } else {
+        let _ = a.remove_attribute("href");
+    }
+}
+
+pub fn show(id: &str, on: bool) {
+    if let Some(el) = get_el(id) {
+        set_style(&el, "display", if on { "" } else { "none" });
+    }
+}
+
+pub fn enable(id: &str, on: bool) {
+    if let Some(el) = get_el(id) {
+        if on {
+            let _ = el.remove_attribute("disabled");
+        } else {
+            set_attr(&el, "disabled", "");
+        }
+    }
+}
+
+/// Moves a slider or fills in a field.
+pub fn set_value(id: &str, value: &str) {
+    if let Some(input) = get_el(id).and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) {
+        input.set_value(value);
+    }
+}
+
+/// What is in a field.
+pub fn value(id: &str) -> Option<String> {
+    let input = get_el(id)?.dyn_into::<HtmlInputElement>().ok()?;
+    Some(input.value())
+}
+
+/// Writes only what is different, or screen readers would read it out again.
+pub fn set_text_of(id: &str, text: &str) {
+    if let Some(el) = get_el(id) {
+        if el.text_content().as_deref() != Some(text) {
+            set_text(&el, text);
+        }
+    }
+}
+
+/// Opens a page of the dashboard, such as "settings/services".
+pub fn go_to(place: &str) {
+    window().location().set_hash(place).ok();
+}
+
+/// The time of day in milliseconds.
+pub fn time_of_day() -> f64 {
+    js_sys::Date::now()
 }
 
 /// Create a styled element with class and optional text
@@ -181,21 +279,17 @@ where
     cb.forget();
 }
 
-// ── Standalone app support ──
-
-/// Get the API origin for the speaker.
-///
-/// In standalone mode (Tauri app), reads the saved speaker host from localStorage.
-/// When served directly from the device, returns `window.location.origin`.
-pub fn api_origin() -> String {
-    if let Some(host) = get_local("encore_speaker_host") {
-        if host.starts_with("http://") || host.starts_with("https://") {
-            return host;
-        }
-        return format!("https://{}", host);
-    }
-    window().location().origin().unwrap_or_default()
+/// Wait without blocking the page.
+pub async fn sleep(ms: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        window()
+            .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms)
+            .ok();
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
+
+// ── Standalone app support ──
 
 /// Check if running as a standalone app (not served from the speaker).
 pub fn is_standalone() -> bool {
@@ -213,16 +307,10 @@ pub fn has_tauri() -> bool {
     }
 }
 
-/// Invoke a Tauri command by name. Returns the result, or None on error.
-pub async fn tauri_invoke(cmd: &str) -> Option<wasm_bindgen::JsValue> {
-    let code = format!("window.__TAURI__.core.invoke('{}')", cmd);
-    let promise: js_sys::Promise = js_sys::eval(&code).ok()?.dyn_into().ok()?;
-    wasm_bindgen_futures::JsFuture::from(promise).await.ok()
-}
-
 /// Discover speakers via Tauri mDNS backend. Returns (name, host_ip) pairs.
 pub async fn tauri_discover_speakers() -> Vec<(String, String)> {
-    let Some(result) = tauri_invoke("discover_speakers").await else {
+    let no_args = wasm_bindgen::JsValue::UNDEFINED;
+    let Ok(result) = crate::link::invoke("discover_speakers", &no_args).await else {
         return Vec::new();
     };
     let Some(arr) = result.dyn_ref::<js_sys::Array>() else {

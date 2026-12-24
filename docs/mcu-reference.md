@@ -167,7 +167,7 @@ during MCU firmware update operations, not a user command.
 | 0x24DD | 1 | LED animation frame index |
 | 0x24E8 | 1 | LED external mode state (4=external active) |
 | 0x24E9 | 1 | TX active flag |
-| 0x2515 | 1 | Bluetooth LED state (set by cmd 0x0B, queried by cmd 0x0C) |
+| 0x2515 | 1 | Housing color (set by cmd 0x0B, queried by cmd 0x0C) |
 | 0x2516 | 1 | Mode variable (set by cmd 0x20) |
 | 0x2517 | 1 | Ack variable (set by cmd 0x22, queried by cmd 0x23) |
 | 0x2518 | 1 | Status variable (queried by cmd 0x26, cleared after read) |
@@ -218,11 +218,11 @@ if-else chain for 0x20-0x26.
 | 0x06 | 0xD79A | 6 | **NO-OP** | Falls through to dispatcher exit |
 | 0x07 | 0xD748 | 6 | Query mode | Response: [0x07, 0x256C contents] |
 | 0x08 | 0xD742 | 6 | LED fixed pattern | Sets r12=14, calls func_f67a (LED drawing with value 14). ARM sends this with 3s sleep before; not a reset |
-| 0x09 | 0xD722 | 6 | RGB LED set | Sets 3 LED channels: byte1=R(ch0), byte2=**G(ch2)**, byte3=**B(ch1)**. G/B swapped in hw channel routing — does NOT affect raw 39-byte frames |
+| 0x09 | 0xD722 | 6 | **Front and Bluetooth light** | byte1 = front amber (ch0), byte2 = front white (ch2), byte3 = light at the Bluetooth button (ch1). See below for the values |
 | 0x0A | 0xD718 | 6 | Single LED brightness | Sets brightness for currently selected LED |
-| 0x0B | 0xD710 | 6 | **Bluetooth LED** | Stores byte1 to 0x2515 — controls BT indicator LED. byte1=1 on, byte1=0 off. Read-back via 0x0C |
-| 0x0C | 0xD6FC | 6 | Query BT LED state | Response: [0x0C, 0x2515 contents] |
-| 0x0D | 0xD6F0 | 6 | Set LED index | Selects which LED (0-12) for 0x09/0x0A to address |
+| 0x0B | 0xD710 | 6 | Housing color | Stores byte1 to 0x2515: 0 is black, 1 is white. Read-back via 0x0C |
+| 0x0C | 0xD6FC | 6 | Query housing color | Response: [0x0C, 0x2515 contents] |
+| 0x0D | 0xD6F0 | 6 | Set LED index | Selects which LED (0-12) for 0x0A to address |
 | 0x0E | — | 41 | LED reset + frame | Handled in multi-byte RX path (not jump table). See LED protocol below |
 | 0x0F | 0xD618 | 6 | Button mode set | Clamps byte1 to max 7, looks up table at 0x2626 |
 | 0x10 | 0xD6EC | 6 | Bootloader transition | Sets r12=2, calls func_f67a. ARM sends this after bootloader version response (0x01,0x00), before firmware data upload |
@@ -251,25 +251,50 @@ Similarly for 0x11 (6 bytes) and 0x12 (129 bytes).
 | 0x21 | Exit external LED mode (return to internal/volume arc mode) |
 | 0x22 | Enter firmware upgrade mode (sets flag 0x24E8=1) |
 
-#### Commands 0x09/0x0A/0x0D — Individual LED Control
+#### Command 0x09 — Front Light and Bluetooth Light
+
+`09 <amber> <white> <bluetooth> 00 00` sets the two lights beside the ring. The front one has
+two colors, amber and white. The third byte is the light at the Bluetooth button. The MCU does
+the blinking by itself.
+
+| Value | Light |
+|-------|-------|
+| 0 | Off |
+| 1 | On |
+| 2 | Dim |
+| 3 | Blinks slowly |
+| 4 | Blinks fast |
+
+The MCU starts with the front light on amber. The original firmware used them like this:
+
+| Light | Shows | When |
+|-------|-------|------|
+| Front | White | Connected and ready |
+| Front | Amber | Otherwise |
+| Front | Amber, blinking fast | WiFi setup |
+| Front | White, blinking fast | Downloading an update |
+| Bluetooth | Blinks slowly | Pairing |
+| Bluetooth | On | A phone is connected |
+
+This comes from the `ledSet` handler in the original `mcu-interface` and from `audio-ui`, which
+calls it. An earlier version of this page took 0x09 for an RGB command for the ring.
+
+#### Commands 0x0A/0x0D — Single LED Control
 
 - `0D <index>`: Select LED 0-12 (0-11 = ring, 12 = center)
-- `09 <R> <G> <B>`: Set RGB (channel mapping: R=ch0, **G=ch2, B=ch1** — G/B swapped in hw routing; raw 39-byte frames use standard RGB, no swap needed)
-- `0A <brightness>`: Set single LED brightness
+- `0A <brightness>`: Set its brightness
 
-#### Command 0x0B — Bluetooth LED
+#### Command 0x0B — Housing Color
 
-Controls the dedicated BT indicator LED. `byte1=1` turns it on, `byte1=0` turns
-it off. Read-back via command 0x0C. Cross-referenced with ARM-side
-`mcu-interface.c` which calls this for BT pairing/connected states.
-
-This resolves the former "unknown Bluetooth LED mechanism" mystery — it was always
-an MCU I2C command.
+Tells the MCU the color of the speaker's housing: 0 is black, 1 is white. Command 0x0C reads it
+back. The original firmware calls these `setDeviceColor` and `getDeviceColor`. An earlier version
+of this page took them for the Bluetooth light.
 
 ### Volume Command (0x03) Details
 
 - Byte 1: volume level 0-100 (stock range: 8-78)
-- Bytes 2-3: Encore uses a sequence toggle alternating between `AB B6` and `AC BE`; stock ARM code does not explicitly set these bytes (undefined stack contents)
+- Encore doesn't send this command. It draws the volume on the ring itself, with LED frames
+- Bytes 2-3: Encore's driver has a function that alternates between `AB B6` and `AC BE`; stock ARM code does not explicitly set these bytes (undefined stack contents)
 - Stock uses 2 volume units per detent click; events debounced at 800ms
 - Volume arc uses LEDs in non-sequential order: `{8, 7, 6, 9, 10, 11, 12, 5}`
   (8 LEDs total, starting from LED 8 bottom-left, wrapping counter-clockwise)
@@ -291,7 +316,7 @@ All events are 6 bytes. Button/touch events use byte 0 = 0x04, byte 1 = event co
 | 0x04 | 0x07 | Reset button long | `ResetLong` |
 | 0x04 | 0x08 | Volume ring CW | `VolumeUp(n)` (byte 2 = steps) |
 | 0x04 | 0x09 | Volume ring CCW | `VolumeDown(n)` (byte 2 = steps) |
-| 0x04 | 0x0A | BT + MIC combo long | — (not handled) |
+| 0x04 | 0x0A | BT + MIC combo long | `BtMicCombo` |
 | 0x01 | 0x00 | Bootloader version response | Version in bytes 3-5. ARM responds by sending cmd 0x10 then firmware data |
 | 0x01 | 0x01 | App version response | `VersionInfo([b3, b4, b5])` |
 | 0x06 | (mode) | Mode response | Second TX response from cmd 0x01 — mode value from SRAM 0x2486 |
@@ -308,17 +333,17 @@ The stock `mcu post init timer` does only:
 
 #### Encore Init (enhanced sequence)
 
-Required before LED frames work. Must be performed in this exact order:
+What `Mcu::init` in `mcu/mod.rs` does, in this order:
 
-1. Send MCU reset: `[0x0E, 0x01, 39x0x00]` (41 bytes), wait 200ms
-2. Send version query (`01 00 00 00 00 00`), wait 100ms
-3. Read 6-byte version response
-4. Send LED acknowledge (`23 00 00 00 6C BA`), wait 50ms
-5. Drain all pending events (read 6 bytes in loop until all-zero, max 10 reads)
-6. Send device color (`25 00 00 00 00 00`), wait 50ms
-7. Send status query (`26 00 00 00 00 00`), wait 50ms, read response
+1. Send version query (`01 00 00 00 00 00`), wait 100ms
+2. Read 6-byte version response
+3. Send LED acknowledge (`23 00 00 00 6C BA`), wait 50ms
+4. Drain all pending events (read 6 bytes in loop until all-zero, max 10 reads)
+5. Send device color (`25 00 00 00 00 00`), wait 50ms
+6. Send status query (`26 00 00 00 00 00`), wait 50ms, read response
 
-Note: Steps 1, 4, and 5 are Encore additions not present in the stock init.
+Note: Steps 3 and 4 are Encore additions not present in the stock init. The first LED frame after
+that carries the flag `0x01`, which switches the ring to external mode.
 
 ## LED Ring
 
@@ -377,19 +402,19 @@ Complete collision set from MCU firmware RE:
 - **NO-OPs (safe to collide)**: 0x02, 0x04, 0x06, 0x0E (in jump table), 0x24
 
 This is why the `[0x0E, flag, frames...]` protocol exists. Several of the animation
-files on the device contain frame bytes that would collide if sent raw (`L_109_c_announce`,
+files listed below contain frame bytes that would collide if sent raw (`L_109_c_announce`,
 `L_207_s_incall`, `L_303_d_wificonnected`, `L_404_o_oobesuccess`), so always use the
 prefix.
 
 ### Animation File Format
 
-The device carries a set of animation files at `/usr/share/lights/` (inherited from the
-stock rootfs). They are useful as worked examples if you are building custom animations:
+The animation files are in `/usr/share/lights/` (inherited from the stock rootfs, see
+[below](#animation-files) for which ones there are). They are useful as worked examples if you are
+building custom animations:
 
 - Raw concatenated 39-byte frames, no header
 - `file_size % 39 == 0` always
-- 28 files (listening, thinking, speaking, alarm, wifi setup, etc.)
-- Playback: batched via the `[0x0E, flag]` prefix, 280ms per 10-frame batch
+- Playback in the stock firmware: batched via the `[0x0E, flag]` prefix, 280ms per 10-frame batch. Encore sends a batch every 8 ticks of its 30 fps loop, about 264ms
 
 ## MCU Operating Modes
 
@@ -427,10 +452,21 @@ For reference only: the stock `audio-ui` binary mapped buttons to actions throug
 per-state table (17 system states covering voice, music, calls, alerts, and setup), each
 state pairing button actions with one of the animation files below. Encore does not use
 this state machine; its mapping is the [Encore Button Mapping](#encore-button-mapping)
-table above. The full stock table can be recovered from an `audio-ui` decompilation if
+table below. The full stock table can be recovered from an `audio-ui` decompilation if
 anyone wants to recreate the original behavior.
 
-## Animation Files on the Device (28 files)
+## Animation Files
+
+Which files a speaker has depends on the firmware. Harman's last one, which `make download` fetches and
+Encore's images are built from, only has the **8** in bold. An older one (11.1842.0) has all 28.
+
+Encore asks for seven of them: `L_101_c_listening`, `L_104_c_thinking`, `L_105_c_cortanaspeaking`,
+`L_108_c_error`, `L_112_c_timer`, `L_301_d_micoff` and `L_302_d_wifisetup`. If the one for the muted microphone is
+missing, Encore draws the light itself, in the same red. It is always dimmed to 35 %, because people
+leave it on for hours. If one of the [voice assistant](voice-assistant.md#the-ring) is missing,
+Encore shows an animation of its own.
+
+The purpose of the `L_2` files is taken from their names.
 
 | File | Frames | Duration | Color | Purpose |
 |------|--------|----------|-------|---------|
@@ -438,23 +474,29 @@ anyone wants to recreate the original behavior.
 | L_104_c_thinking | 91 | 3.0s | — | Voice processing |
 | L_105_c_cortanaspeaking | 26 | 0.9s | — | Voice response |
 | L_106_c_success | 22 | 0.7s | — | Action succeeded |
-| L_108_c_error | 20 | 0.7s | Purple ring + 2 bright spots | Error state |
+| **L_108_c_error** | 20 | 0.7s | Purple ring + 2 bright spots | Error state |
 | L_109_c_announce | 49 | 1.6s | — | Notification |
 | L_111_c_alarm | 95 | 3.2s | — | Alarm ringing |
 | L_112_c_timer | 95 | 3.2s | — | Timer ringing |
 | L_113_c_unabletoreachinternet | 20 | 0.7s | — | No internet |
+| L_201_s_callconnect | 191 | 6.4s | — | Call: connecting |
+| L_203_s_dialing | 188 | 6.3s | — | Call: dialing |
+| L_204_s_ring | 188 | 6.3s | — | Call: ringing |
+| L_205_s_callconnected | 26 | 0.9s | — | Call: connected |
+| L_207_s_incall | 350 | 11.7s | — | Call: in progress |
+| L_208_s_hangup | 26 | 0.9s | — | Call: ended |
 | L_301_d_micoff | 27 | 0.9s | Red (B5,03,03) | Mic muted |
-| L_302_d_wifisetup | 51 | 1.7s | Gray ring + dim rotate | WiFi setup |
-| L_303_d_wificonnected | 76 | 2.5s | White→fade | WiFi connected |
-| L_309_d_pinreset | 72 | 2.4s | — | Factory reset |
-| L_311_d_pluggedin | 69 | 2.3s | Off→fade | Power on |
-| L_312_d_shorttap | 34 | 1.1s | Center green→blue flash | Short tap feedback |
+| **L_302_d_wifisetup** | 51 | 1.7s | Gray ring + dim rotate | WiFi setup |
+| **L_303_d_wificonnected** | 76 | 2.5s | White→fade | WiFi connected |
+| **L_309_d_pinreset** | 72 | 2.4s | — | Factory reset |
+| **L_311_d_pluggedin** | 69 | 2.3s | Off→fade | Power on |
+| **L_312_d_shorttap** | 34 | 1.1s | Center green→blue flash | Short tap feedback |
 | L_313_d_longtap | 60 | 2.0s | — | Long tap feedback |
 | L_401_o_startupgreeting | 77 | 2.6s | Off→fade in | Startup greeting |
 | L_402a_o_apconnect | 51 | 1.7s | — | AP mode |
 | L_402b_o_apconnected | 76 | 2.5s | — | AP connected |
-| L_403_o_firstupdate | 68 | 2.3s | — | First update |
-| L_404_o_oobesuccess | 97 | 3.2s | — | Setup complete |
+| **L_403_o_firstupdate** | 68 | 2.3s | — | First update |
+| **L_404_o_oobesuccess** | 97 | 3.2s | — | Setup complete |
 | test_pattern | 69 | 2.3s | — | Test pattern |
 
 ## Encore Implementation
@@ -464,18 +506,20 @@ anyone wants to recreate the original behavior.
 | `encore/crates/encore-firmware/src/mcu/mod.rs` | MCU driver: init, volume, LED frames, events |
 | `encore/crates/encore-firmware/src/mcu/i2c.rs` | Low-level I2C bus access (retry, backoff) |
 | `encore/crates/encore-firmware/src/led.rs` | LED ring subsystem: animations, volume arc, button routing |
+| `encore/crates/encore-firmware/src/lights.rs` | The front light and the light at the Bluetooth button |
 
 ### Encore Button Mapping
 
 | MCU Event | Action |
 |-----------|--------|
-| TouchShortPress | Play/pause |
+| TouchShortPress | Stop whatever plays, or go on with what played last |
 | TouchLongPress | Voice trigger (push-to-talk) |
-| BluetoothShort | Toggle Bluetooth pairing |
-| BluetoothLong | Logged only (reserved) |
+| BluetoothShort | Wait for a new phone for two minutes, or stop waiting |
+| BluetoothLong | Confirm a change of the [SSH password](troubleshooting.md#ssh-access), if one is waiting. Otherwise nothing |
 | MicShort | Toggle mic mute |
 | MicLong | Enter WiFi setup / AP mode |
-| ResetShort / ResetLong | Logged only (the reset itself is handled in hardware) |
+| BtMicCombo (Bluetooth + mic held) | Logged only |
+| ResetShort / ResetLong | Nothing (the reset itself is handled in hardware) |
 | VolumeUp(n) / VolumeDown(n) | Adjust volume by `volume_ring_step` (default 2) per step, show LED arc |
 
 ## Appendix: Source Material

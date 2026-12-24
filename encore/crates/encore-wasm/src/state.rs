@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
+use crate::services::Services;
 use encore_common::protocol::*;
 
 thread_local! {
@@ -22,22 +23,14 @@ pub struct AppState {
     pub subsystems: HashMap<String, SubsystemSnapshot>,
 
     // ── Event-driven ──
-    pub track: Option<TrackInfo>,
-    pub spotify_status: Option<SpotifyStatus>,
-    pub sendspin_status: Option<SendspinStatus>,
-    /// Manual Stage card preview override when user clicks Spotify/Sendspin on the Source Tuner.
-    pub stage_source_override: Option<&'static str>,
+    pub services: Services,
     pub network: Option<NetworkState>,
     pub led: Option<LedAnimation>,
     pub config: Option<EncoreConfig>,
     pub bt_devices: Vec<BtEvent>,
     pub bt_status: Option<BtStatus>,
-    /// AVRCP now-playing metadata for the connected source (None when idle).
-    pub bt_track: Option<BtTrack>,
-    /// AVRCP playback position/duration (None when idle/unknown).
-    pub bt_playstatus: Option<BtPlayStatus>,
-    pub voice_status: Option<VoiceStatus>,
-    pub master_volume: u8,
+    /// `None` until the speaker has said how loud it is.
+    pub master_volume: Option<u8>,
 
     // ── UI state ──
     pub active_page: String,
@@ -98,12 +91,20 @@ pub struct AppState {
     pub safe_mode: bool,
     /// True after the one-time safe mode modal has been dismissed.
     pub safe_mode_modal_shown: bool,
+    /// The chips for the sound and the lights don't answer.
+    pub chips_stuck: bool,
     /// Boot source: "next", "lsync", "rootfs", "dev", or "unknown".
     pub boot_source: String,
 
     // ── Standalone app (Tauri) ──
     /// Speaker host/IP for standalone mode (e.g. "192.168.43.1").
     pub speaker_host: Option<String>,
+    /// Why there is no connection, if it takes the owner to change that.
+    pub link_error: Option<encore_common::app_link::LinkError>,
+    /// The speaker the connect page has to explain something about, and what.
+    pub refused: Option<(String, encore_common::app_link::LinkError)>,
+    /// Speakers found at startup, as (name, host).
+    pub found_speakers: Vec<(String, String)>,
 
     // ── Boot sequence ──
     /// Set to true when ConfigLoaded message arrives via WebSocket.
@@ -112,93 +113,18 @@ pub struct AppState {
     pub boot_system_received: bool,
 }
 
-/// Derive the active audio source for the Tuner indicator and mini-bar.
-///
-/// Pure function of state — there is NO source-switch protocol message (see the
-/// design v2 resolution). Precedence:
-/// 1. Sendspin if actively playing
-/// 2. Spotify if actively playing
-/// 3. Connected Bluetooth device (last event wins over `bt_devices`, or live `bt_status`)
-/// 4. Manual Stage preview override (tapping Spotify/Sendspin on the Tuner while idle)
-/// 5. Voice if the `wyoming` subsystem is Running
-/// 6. Sendspin if Spotify is disabled and Sendspin is enabled
-/// 7. Defaults to "spotify" when idle.
-pub fn active_source(s: &AppState) -> &'static str {
-    if s.sendspin_status
-        .as_ref()
-        .map(|st| st.is_playing)
-        .unwrap_or(false)
-    {
-        return "sendspin";
-    }
-    if s.spotify_status
-        .as_ref()
-        .map(|st| st.is_playing)
-        .unwrap_or(false)
-    {
-        return "spotify";
-    }
-    // Last-event-wins: a later DeviceConnected for a different addr replaces the
-    // current one; a DeviceDisconnected for the connected addr clears it.
-    let mut connected: Option<&str> = None;
-    for ev in &s.bt_devices {
-        match ev {
-            BtEvent::DeviceConnected { addr, .. } => connected = Some(addr.as_str()),
-            BtEvent::DeviceDisconnected { addr } => {
-                if connected == Some(addr.as_str()) {
-                    connected = None;
-                }
-            }
-            _ => {}
-        }
-    }
-    // Fall back to the authoritative live status: a dashboard opened (or WS-
-    // reconnected) mid-stream gets a BluetoothStatus with `connected` set but no
-    // DeviceConnected event, so the event log above is empty even though a device
-    // is connected. Mirrors the precedence the Bluetooth settings page uses.
-    if connected.is_some()
-        || s.bt_status
-            .as_ref()
-            .is_some_and(|st| st.connected.is_some())
-    {
-        return "bluetooth";
-    }
-    if let Some(override_src) = s.stage_source_override {
-        return override_src;
-    }
-    if s.subsystems
-        .get("wyoming")
-        .map(|sub| sub.state == SubsystemState::Running)
-        .unwrap_or(false)
-    {
-        return "voice";
-    }
-    if let Some(ref cfg) = s.config {
-        if !cfg.spotify_enabled && cfg.sendspin_enabled {
-            return "sendspin";
-        }
-    }
-    "spotify"
-}
-
 impl Default for AppState {
     fn default() -> Self {
         Self {
             system: None,
             subsystems: HashMap::new(),
-            track: None,
-            spotify_status: None,
-            sendspin_status: None,
-            stage_source_override: None,
+            services: Services::default(),
             network: None,
             led: None,
             config: None,
             bt_devices: Vec::new(),
             bt_status: None,
-            bt_track: None,
-            bt_playstatus: None,
-            voice_status: None,
-            master_volume: 30,
+            master_volume: None,
             active_page: "home".into(),
             config_dirty: false,
             connected: false,
@@ -231,8 +157,12 @@ impl Default for AppState {
             audio_power_state: "active".into(),
             safe_mode: false,
             safe_mode_modal_shown: false,
+            chips_stuck: false,
             boot_source: String::new(),
             speaker_host: None,
+            link_error: None,
+            refused: None,
+            found_speakers: Vec::new(),
             boot_config_received: false,
             boot_system_received: false,
         }
@@ -272,131 +202,4 @@ where
         let mut inner = state.borrow_mut();
         f(&mut inner)
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use encore_common::protocol::{
-        BtEvent, DebugMode, SpotifyStatus, SubsystemSnapshot, SubsystemState,
-    };
-
-    fn playing(is_playing: bool) -> SpotifyStatus {
-        SpotifyStatus {
-            is_playing,
-            shuffle: false,
-            repeat_context: false,
-            repeat_track: false,
-            volume: 50,
-            position_ms: 0,
-            duration_ms: 0,
-            track: None,
-            connected_user: None,
-        }
-    }
-
-    fn wyoming_running() -> SubsystemSnapshot {
-        SubsystemSnapshot {
-            name: "wyoming".into(),
-            state: SubsystemState::Running,
-            debug_mode: DebugMode::Production,
-            restart_count: 0,
-            msg_count: 0,
-            uptime_secs: 1,
-        }
-    }
-
-    #[test]
-    fn spotify_playing_wins() {
-        let mut s = AppState {
-            spotify_status: Some(playing(true)),
-            ..Default::default()
-        };
-        s.bt_devices.push(BtEvent::DeviceConnected {
-            name: "Phone".into(),
-            addr: "AA".into(),
-        });
-        assert_eq!(active_source(&s), "spotify");
-    }
-
-    #[test]
-    fn bluetooth_when_connected_and_not_playing() {
-        let mut s = AppState {
-            spotify_status: Some(playing(false)),
-            ..Default::default()
-        };
-        s.bt_devices.push(BtEvent::DeviceConnected {
-            name: "Phone".into(),
-            addr: "AA".into(),
-        });
-        assert_eq!(active_source(&s), "bluetooth");
-    }
-
-    #[test]
-    fn bluetooth_ignored_after_disconnect() {
-        let mut s = AppState::default();
-        s.bt_devices.push(BtEvent::DeviceConnected {
-            name: "Phone".into(),
-            addr: "AA".into(),
-        });
-        s.bt_devices
-            .push(BtEvent::DeviceDisconnected { addr: "AA".into() });
-        s.subsystems.insert("wyoming".into(), wyoming_running());
-        assert_eq!(active_source(&s), "voice");
-    }
-
-    #[test]
-    fn voice_when_wyoming_running() {
-        let mut s = AppState::default();
-        s.subsystems.insert("wyoming".into(), wyoming_running());
-        assert_eq!(active_source(&s), "voice");
-    }
-
-    #[test]
-    fn defaults_to_spotify_when_idle() {
-        let s = AppState::default();
-        assert_eq!(active_source(&s), "spotify");
-    }
-
-    #[test]
-    fn sendspin_playing_wins_over_spotify_and_bluetooth() {
-        let mut s = AppState {
-            spotify_status: Some(playing(true)),
-            sendspin_status: Some(SendspinStatus {
-                enabled: true,
-                connected: true,
-                is_playing: true,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        s.bt_devices.push(BtEvent::DeviceConnected {
-            name: "Phone".into(),
-            addr: "AA".into(),
-        });
-        assert_eq!(active_source(&s), "sendspin");
-    }
-
-    #[test]
-    fn sendspin_connected_idle_keeps_spotify_stage() {
-        let s = AppState {
-            sendspin_status: Some(SendspinStatus {
-                enabled: true,
-                connected: true,
-                is_playing: false,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        assert_eq!(active_source(&s), "spotify");
-    }
-
-    #[test]
-    fn sendspin_override_shows_sendspin_when_idle() {
-        let s = AppState {
-            stage_source_override: Some("sendspin"),
-            ..Default::default()
-        };
-        assert_eq!(active_source(&s), "sendspin");
-    }
 }
